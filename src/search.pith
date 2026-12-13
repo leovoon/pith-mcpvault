@@ -1,5 +1,466 @@
-import tools as tools
+# search_notes: multi-word matching with BM25 reranking.
+#
+# Every whitespace-separated word of the query must appear in the searched
+# text (content and, when enabled, frontmatter). Matching notes are ranked by
+# BM25 over their word tokens, and the result is a compact JSON array.
 
-# tool group: search
+import std.collections as collections
+import std.fs as fs
+import std.json as json
+import std.math as math
+import std.strings as strings
+import std.text as text
+import frontmatter as frontmatter
+import tools as tools
+import vault as vault
+
+# one matched note, already shaped like the compact JSON result.
+struct Hit:
+    path: String
+    title: String
+    excerpt: String
+    match_count: Int
+    line: Int
+    uri: String
+    doc_len: Int
+    tf: List[Int]
+
+# a hit with its BM25 score, kept together for sorting.
+struct Ranked:
+    hit: Hit
+    score: Float
+
+# ---------------------------------------------------------------------------
+# pure helpers
+# ---------------------------------------------------------------------------
+
+fn min_int(left: Int, right: Int) -> Int:
+    if left < right:
+        return left
+    return right
+
+# split text into word tokens for BM25, folding case unless asked not to.
+# a token is a run of non-whitespace, the same unit the query is split into.
+fn tokenize(source: String, case_sensitive: Bool) -> List[String]:
+    words := strings.words(source)
+    if case_sensitive:
+        return words
+    mut out: List[String] := []
+    for word in words:
+        out.push(word.to_lower())
+    return out
+
+# the query words, folded to match the tokenizer.
+fn query_terms(query: String, case_sensitive: Bool) -> List[String]:
+    words := strings.words(query)
+    if case_sensitive:
+        return words
+    mut out: List[String] := []
+    for word in words:
+        out.push(word.to_lower())
+    return out
+
+fn normalize(source: String, case_sensitive: Bool) -> String:
+    if case_sensitive:
+        return source
+    return source.to_lower()
+
+fn token_count(tokens: List[String], term: String) -> Int:
+    mut count := 0
+    for token in tokens:
+        if token == term:
+            count += 1
+    return count
+
+fn has_token(tokens: List[String], term: String) -> Bool:
+    for token in tokens:
+        if token == term:
+            return true
+    return false
+
+fn matches_all(terms: List[String], haystack: String) -> Bool:
+    for term in terms:
+        if haystack.index_of(term) < 0:
+            return false
+    return true
+
+fn first_match(terms: List[String], haystack: String) -> Int:
+    mut best := -1
+    for term in terms:
+        idx := haystack.index_of(term)
+        if idx >= 0 and (best < 0 or idx < best):
+            best = idx
+    return best
+
+fn first_matched_term(terms: List[String], haystack: String, index: Int) -> String:
+    for term in terms:
+        if haystack.index_of(term) == index:
+            return term
+    return terms[0]
+
+fn match_count(terms: List[String], haystack: String) -> Int:
+    mut total := 0
+    for term in terms:
+        total += strings.count(haystack, term)
+    return total
+
+# BM25 term score: idf * saturated, length-normalized term frequency.
+fn bm25_score(tf: Int, df: Int, doc_len: Int, avgdl: Float, doc_count: Int) -> Float:
+    if tf <= 0 or doc_count <= 0:
+        return 0.0
+    k1 := 1.2
+    b := 0.75
+    n := doc_count.to_float()
+    d := df.to_float()
+    idf := math.log(1.0 + (n - d + 0.5) / (d + 0.5))
+    freq := tf.to_float()
+    length := doc_len.to_float()
+    denom := freq + k1 * (1.0 - b + b * length / avgdl)
+    return idf * (freq * (k1 + 1.0)) / denom
+
+# 21 characters of context on each side of the first match.
+fn excerpt_at(source: String, index: Int, term_len: Int) -> String:
+    mut start := index - 21
+    if start < 0:
+        start = 0
+    start = text.floor_boundary(source, start)
+    mut stop := index + term_len + 21
+    if stop > source.len():
+        stop = source.len()
+    stop = text.ceil_boundary(source, stop)
+    mut excerpt := source.substring(start, stop).trim()
+    if start > 0:
+        excerpt = "..." + excerpt
+    if stop < source.len():
+        excerpt = excerpt + "..."
+    return excerpt
+
+# 1-based line number of a byte index.
+fn line_of(source: String, index: Int) -> Int:
+    return strings.count(source.substring(0, index), "\n") + 1
+
+# the frontmatter block without its fences (what MCPVault searches alone).
+fn frontmatter_inner(raw: String) -> String:
+    lines := raw.split("\n")
+    mut out: List[String] := []
+    for line, i in lines:
+        if i == 0:
+            continue
+        trimmed := line.trim()
+        if trimmed == "---" or trimmed == "...":
+            continue
+        out.push(line)
+    return out.join("\n")
+
+fn file_stem(rel: String) -> String:
+    mut name := rel
+    slash := rel.last_index_of("/")
+    if slash >= 0:
+        name = rel.substring(slash + 1, rel.len())
+    dot := name.last_index_of(".")
+    if dot > 0:
+        return name.substring(0, dot)
+    return name
+
+fn note_title(block: frontmatter.Split, rel: String) -> String:
+    if block.has:
+        title := frontmatter.field(block.raw, "title")
+        if title != "":
+            return title
+    return file_stem(rel)
+
+# ---------------------------------------------------------------------------
+# percent encoding
+# ---------------------------------------------------------------------------
+
+# RFC 3986 unreserved: A-Z a-z 0-9 - _ . ~
+fn is_unreserved(code: Int) -> Bool:
+    if code >= 65 and code <= 90:
+        return true
+    if code >= 97 and code <= 122:
+        return true
+    if code >= 48 and code <= 57:
+        return true
+    return code == 45 or code == 95 or code == 46 or code == 126
+
+fn hex_digit(value: Int) -> String:
+    digits := "0123456789ABCDEF"
+    return digits[value]
+
+fn hex_byte(value: Int) -> String:
+    return hex_digit(value / 16) + hex_digit(value % 16)
+
+# encode every byte outside the unreserved set as %XX, uppercase.
+fn percent_encode(value: String) -> String:
+    mut parts: List[String] := []
+    for i in 0..value.len():
+        code := ord(value[i])
+        if is_unreserved(code):
+            parts.push(value[i])
+        else:
+            parts.push("%" + hex_byte(code))
+    return parts.join("")
+
+# Obsidian opens a note by absolute path without its .md extension.
+fn note_uri_path(abs_path: String) -> String:
+    if abs_path.ends_with(".md"):
+        return abs_path.substring(0, abs_path.len() - 3)
+    return abs_path
+
+# ---------------------------------------------------------------------------
+# the search itself
+# ---------------------------------------------------------------------------
+
+fn ranked_before(a: Ranked, b: Ranked) -> Bool:
+    if a.score > b.score:
+        return true
+    if b.score > a.score:
+        return false
+    return a.hit.path < b.hit.path
+
+fn search_vault(root: String, query: String, limit: Int, search_content: Bool, search_frontmatter: Bool, case_sensitive: Bool) -> List[Hit]:
+    terms := query_terms(query, case_sensitive)
+    if terms.is_empty() or limit <= 0:
+        return []
+    if not search_content and not search_frontmatter:
+        return []
+
+    mut doc_freq: List[Int] := []
+    for term in terms:
+        doc_freq.push(0)
+
+    mut candidates: List[Hit] := []
+    mut doc_count := 0
+    mut total_len := 0
+
+    for rel in vault.walk_notes(root):
+        resolved := vault.resolve(root, rel)
+        if resolved.is_err:
+            continue
+        read := fs.read(resolved.ok)
+        if read.is_err:
+            continue
+        content := read.ok
+        block := frontmatter.split(content)
+
+        mut searchable := ""
+        if search_content and search_frontmatter:
+            searchable = content
+        elif search_content:
+            searchable = block.body
+        elif search_frontmatter:
+            searchable = frontmatter_inner(block.raw)
+
+        haystack := normalize(searchable, case_sensitive)
+        tokens := tokenize(searchable, case_sensitive)
+        doc_count += 1
+        total_len += tokens.len()
+
+        mut ti := 0
+        while ti < terms.len():
+            if has_token(tokens, terms[ti]):
+                doc_freq[ti] += 1
+            ti += 1
+
+        if not matches_all(terms, haystack):
+            continue
+
+        first := first_match(terms, haystack)
+        mut tf: List[Int] := []
+        for term in terms:
+            tf.push(token_count(tokens, term))
+
+        mut excerpt := ""
+        mut line := 0
+        mut count := 0
+        if first >= 0:
+            matched := first_matched_term(terms, haystack, first)
+            excerpt = excerpt_at(searchable, first, matched.len())
+            line = line_of(searchable, first)
+            count = match_count(terms, haystack)
+        else:
+            excerpt = searchable.substring(0, min_int(50, searchable.len())).trim()
+            if searchable.len() > 50:
+                excerpt = excerpt + "..."
+
+        uri := "obsidian://open?path=" + percent_encode(note_uri_path(resolved.ok))
+        candidates.push(Hit(rel, note_title(block, rel), excerpt, count, line, uri, tokens.len(), tf))
+
+    mut avgdl := 1.0
+    if doc_count > 0:
+        avgdl = total_len.to_float() / doc_count.to_float()
+    if avgdl <= 0.0:
+        avgdl = 1.0
+
+    mut ranked: List[Ranked] := []
+    for hit in candidates:
+        mut score := 0.0
+        mut i := 0
+        while i < terms.len():
+            score += bm25_score(hit.tf[i], doc_freq[i], hit.doc_len, avgdl, doc_count)
+            i += 1
+        ranked.push(Ranked(hit, score))
+
+    ordered := collections.sort_by(ranked, ranked_before)
+    mut out: List[Hit] := []
+    for item, i in ordered:
+        if i >= limit:
+            break
+        out.push(item.hit)
+    return out
+
+fn hits_json(hits: List[Hit]) -> String:
+    arr := json.make_array()
+    for hit in hits:
+        obj := json.make_object()
+        json.object_set(obj, "p", json.make_string(hit.path))
+        json.object_set(obj, "t", json.make_string(hit.title))
+        json.object_set(obj, "ex", json.make_string(hit.excerpt))
+        json.object_set(obj, "mc", json.make_int(hit.match_count))
+        json.object_set(obj, "ln", json.make_int(hit.line))
+        json.object_set(obj, "uri", json.make_string(hit.uri))
+        json.array_push(arr, obj)
+    return json.encode(arr)
+
+# ---------------------------------------------------------------------------
+# tool
+# ---------------------------------------------------------------------------
+
+fn search_notes_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"query\":{{\"type\":\"string\",\"description\":\"Search query text; every whitespace-separated word must match.\"}},\"limit\":{{\"type\":\"integer\",\"description\":\"Maximum number of results (default: 20)\"}},\"searchContent\":{{\"type\":\"boolean\",\"description\":\"Search in note content (default: true)\"}},\"searchFrontmatter\":{{\"type\":\"boolean\",\"description\":\"Search in frontmatter (default: false)\"}},\"caseSensitive\":{{\"type\":\"boolean\",\"description\":\"Case sensitive search (default: false)\"}}}},\"required\":[\"query\"]}}"
+
+fn handle_search_notes(root: String, args: Int) -> tools.ToolResult:
+    if args < 0 or json.type_of(args) != "object":
+        return tools.fail_result("missing arguments")
+    if not json.object_has(args, "query"):
+        return tools.fail_result("missing required argument: query")
+    if json.type_of(json.object_get(args, "query")) != "string":
+        return tools.fail_result("query must be a string")
+    query := json.object_get_string(args, "query")
+    if query.trim() == "":
+        return tools.text("[]")
+
+    mut limit := 20
+    if json.object_has(args, "limit"):
+        node := json.object_get(args, "limit")
+        kind := json.type_of(node)
+        if kind == "int":
+            limit = json.get_int(node)
+        elif kind == "float":
+            limit = json.get_float(node).to_int()
+    if limit < 0:
+        limit = 0
+
+    search_content := json.object_get_bool_or(args, "searchContent", true)
+    search_frontmatter := json.object_get_bool_or(args, "searchFrontmatter", false)
+    case_sensitive := json.object_get_bool_or(args, "caseSensitive", false)
+
+    hits := search_vault(root, query, limit, search_content, search_frontmatter, case_sensitive)
+    return tools.text(hits_json(hits))
+
+# the search tool group.
 pub fn tools() -> List[tools.Tool]:
-    return []
+    return [
+        tools.Tool(
+            "search_notes",
+            "Search notes with multi-word matching and BM25 ranking. Every whitespace-separated query word must appear in the searched text. Returns compact JSON with path, title, excerpt, match count, line number and Obsidian URI.",
+            search_notes_schema(),
+            handle_search_notes,
+        ),
+    ]
+
+# ---------------------------------------------------------------------------
+# tests
+# ---------------------------------------------------------------------------
+
+test "search tool group exposes search_notes":
+    group := tools()
+    assert_eq(group.len(), 1)
+    assert_eq(group[0].name, "search_notes")
+    parsed := json.parse(group[0].schema)
+    assert(parsed >= 0)
+    assert_eq(json.type_of(parsed), "object")
+
+test "tokenizer splits on whitespace and folds case":
+    assert_eq(tokenize("One  two\tTHREE\nfour", false).join(","), "one,two,three,four")
+    assert_eq(tokenize("One  two", true).join(","), "One,two")
+    assert_eq(tokenize("   ", false).len(), 0)
+
+test "bm25 scores saturate term frequency and penalize long notes":
+    # N=10, df=3, tf=2, dl=100, avgdl=50:
+    # idf = ln(1 + 7.5/3.5), denom = 2 + 1.2*(0.25 + 0.75*2).
+    score := bm25_score(2, 3, 100, 50.0, 10)
+    assert(math.abs_float(score - 1.228922) < 0.000001)
+    assert_eq(bm25_score(0, 3, 100, 50.0, 10), 0.0)
+    # a rarer term has a larger idf, so it scores higher at equal tf.
+    assert(bm25_score(1, 1, 10, 10.0, 10) > bm25_score(1, 5, 10, 10.0, 10))
+    # at equal tf and df, the shorter note wins.
+    assert(bm25_score(1, 1, 5, 10.0, 10) > bm25_score(1, 1, 20, 10.0, 10))
+
+test "percent encoder keeps only unreserved bytes":
+    assert_eq(percent_encode("a b/c~d_e-f.g"), "a%20b%2Fc~d_e-f.g")
+    assert_eq(percent_encode("/tmp/vault"), "%2Ftmp%2Fvault")
+    assert_eq(percent_encode("é!"), "%C3%A9%21")
+    assert_eq(percent_encode("AZaz09-_.~"), "AZaz09-_.~")
+
+test "search matches every query word and ranks by bm25":
+    dir := fs.make_temp_dir("pith-search-")!
+    defer fs.remove_all(dir)
+    assert(fs.write(dir + "/alpha.md", "# Alpha\n\nbanana apple\n")!)
+    assert(fs.write(dir + "/beta.md", "---\ntitle: Beta Note\n---\n\nbanana banana\n")!)
+    assert(fs.make_dirs(dir + "/sub"))
+    assert(fs.write(dir + "/sub/gamma.md", "banana\n")!)
+
+    hits := search_vault(dir, "banana", 20, true, false, false)
+    assert_eq(hits.len(), 3)
+    assert_eq(hits[0].path, "beta.md")
+    assert_eq(hits[0].title, "Beta Note")
+
+    one := search_vault(dir, "banana apple", 20, true, false, false)
+    assert_eq(one.len(), 1)
+    assert_eq(one[0].path, "alpha.md")
+
+    limited := search_vault(dir, "banana", 1, true, false, false)
+    assert_eq(limited.len(), 1)
+
+test "search honors case and frontmatter switches":
+    dir := fs.make_temp_dir("pith-search-")!
+    defer fs.remove_all(dir)
+    assert(fs.write(dir + "/meta.md", "---\nstatus: uniquetag\n---\nBANANA body\n")!)
+
+    assert_eq(search_vault(dir, "banana", 20, true, false, false).len(), 1)
+    assert_eq(search_vault(dir, "banana", 20, true, false, true).len(), 0)
+    assert_eq(search_vault(dir, "BANANA", 20, true, false, true).len(), 1)
+    assert_eq(search_vault(dir, "uniquetag", 20, true, false, false).len(), 0)
+    assert_eq(search_vault(dir, "uniquetag", 20, false, true, false).len(), 1)
+    assert_eq(search_vault(dir, "uniquetag", 20, true, true, false).len(), 1)
+    assert_eq(search_vault(dir, "   ", 20, true, false, false).len(), 0)
+
+test "search reports excerpt, line, match count and uri":
+    dir := fs.make_temp_dir("pith-search-")!
+    defer fs.remove_all(dir)
+    assert(fs.write(dir + "/one.md", "first line\nsecond banana line\n")!)
+
+    hits := search_vault(dir, "banana", 20, true, false, false)
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].line, 2)
+    assert_eq(hits[0].match_count, 1)
+    assert(hits[0].excerpt.contains("banana"))
+    assert_eq(hits[0].uri, "obsidian://open?path=" + percent_encode(dir + "/one"))
+
+test "search handler validates arguments":
+    dir := fs.make_temp_dir("pith-search-")!
+    defer fs.remove_all(dir)
+    assert(fs.write(dir + "/one.md", "banana\n")!)
+
+    assert(handle_search_notes(dir, -1).is_error)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    assert(handle_search_notes(dir, json.parse("{{}}")).is_error)
+    result := handle_search_notes(dir, json.parse("{{\"query\":\"banana\",\"limit\":1}}"))
+    assert(not result.is_error)
+    parsed := json.parse(result.text)
+    assert_eq(json.type_of(parsed), "array")
+    assert_eq(json.array_len(parsed), 1)
+    empty := handle_search_notes(dir, json.parse("{{\"query\":\"  \"}}"))
+    assert_eq(empty.text, "[]")

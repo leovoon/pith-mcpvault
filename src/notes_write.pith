@@ -1,5 +1,522 @@
-import tools as tools
+# notes_write: the mutating note tools.
+#
+# write_note, patch_note, delete_note, move_note and move_file. every source
+# and destination path goes through vault.resolve first, content changes are
+# written atomically, and every failure comes back as a tool result instead
+# of a crash.
 
-# tool group: notes_write
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.os as os
+import std.os.path as path
+import std.strings as strings
+
+import frontmatter as frontmatter
+import tools as tools
+import vault as vault
+
+WRITE_MODES := ["overwrite", "append", "prepend"]
+TRASH_MODES := ["none", "local", "system"]
+
+# the notes_write tool group: write_note, patch_note, delete_note,
+# move_note and move_file.
 pub fn tools() -> List[tools.Tool]:
-    return []
+    return [
+        tools.Tool("write_note", "Write a note in the vault. overwrite (default) replaces it and merges optional frontmatter; append and prepend add content at the end or start.", write_note_schema(), handle_write_note),
+        tools.Tool("patch_note", "Replace an exact string in a note. Fails when the string is missing or ambiguous unless replaceAll is true.", patch_note_schema(), handle_patch_note),
+        tools.Tool("delete_note", "Delete a note after confirming its path. trashMode none deletes permanently, local moves it to <vault>/.trash, system moves it to ~/.Trash.", delete_note_schema(), handle_delete_note),
+        tools.Tool("move_note", "Move or rename a note. Both paths must have a note extension.", move_note_schema(), handle_move_note),
+        tools.Tool("move_file", "Move or rename any vault file, binary included. Both paths must be confirmed.", move_file_schema(), handle_move_file),
+    ]
+
+# ---------------------------------------------------------------
+# Schemas
+# ---------------------------------------------------------------
+
+fn write_note_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Vault-relative note path\"}},\"content\":{{\"type\":\"string\",\"description\":\"Note content\"}},\"frontmatter\":{{\"type\":\"object\",\"description\":\"Frontmatter fields to merge in overwrite mode\"}},\"mode\":{{\"type\":\"string\",\"enum\":[\"overwrite\",\"append\",\"prepend\"],\"description\":\"Write mode (default overwrite)\"}}}},\"required\":[\"path\",\"content\"]}}"
+
+fn patch_note_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Vault-relative note path\"}},\"oldString\":{{\"type\":\"string\",\"description\":\"Exact text to replace\"}},\"newString\":{{\"type\":\"string\",\"description\":\"Replacement text\"}},\"replaceAll\":{{\"type\":\"boolean\",\"description\":\"Replace every match instead of failing on ambiguity\"}}}},\"required\":[\"path\",\"oldString\",\"newString\"]}}"
+
+fn delete_note_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Vault-relative note path\"}},\"confirmPath\":{{\"type\":\"string\",\"description\":\"Must equal path\"}},\"trashMode\":{{\"type\":\"string\",\"enum\":[\"none\",\"local\",\"system\"],\"description\":\"none deletes permanently, local moves to .trash, system moves to ~/.Trash\"}}}},\"required\":[\"path\",\"confirmPath\"]}}"
+
+fn move_note_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"oldPath\":{{\"type\":\"string\",\"description\":\"Current vault-relative note path\"}},\"newPath\":{{\"type\":\"string\",\"description\":\"New vault-relative note path\"}},\"overwrite\":{{\"type\":\"boolean\",\"description\":\"Replace the destination when it exists\"}}}},\"required\":[\"oldPath\",\"newPath\"]}}"
+
+fn move_file_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"oldPath\":{{\"type\":\"string\",\"description\":\"Current vault-relative path\"}},\"newPath\":{{\"type\":\"string\",\"description\":\"New vault-relative path\"}},\"confirmOldPath\":{{\"type\":\"string\",\"description\":\"Must equal oldPath\"}},\"confirmNewPath\":{{\"type\":\"string\",\"description\":\"Must equal newPath\"}},\"overwrite\":{{\"type\":\"boolean\",\"description\":\"Replace the destination when it exists\"}}}},\"required\":[\"oldPath\",\"newPath\",\"confirmOldPath\",\"confirmNewPath\"]}}"
+
+# ---------------------------------------------------------------
+# Argument helpers
+# ---------------------------------------------------------------
+
+fn one_of(value: String, allowed: List[String]) -> Bool:
+    for item in allowed:
+        if item == value:
+            return true
+    return false
+
+# a required string argument. an empty value is allowed here: callers that
+# need one use require_non_empty.
+fn require_string(args: Int, key: String) -> String!:
+    if args < 0 or json.type_of(args) != "object":
+        fail "missing arguments"
+    if not json.object_has(args, key):
+        fail "missing required argument: " + key
+    node := json.object_get(args, key)
+    if json.type_of(node) != "string":
+        fail "argument must be a string: " + key
+    return json.get_string(node)
+
+fn require_non_empty(args: Int, key: String) -> String!:
+    value := require_string(args, key)!
+    if value == "":
+        fail "argument must not be empty: " + key
+    return value
+
+fn optional_string(args: Int, key: String, fallback: String) -> String:
+    if args < 0 or json.type_of(args) != "object" or not json.object_has(args, key):
+        return fallback
+    node := json.object_get(args, key)
+    if json.type_of(node) != "string":
+        return fallback
+    return json.get_string(node)
+
+fn optional_bool(args: Int, key: String, fallback: Bool) -> Bool:
+    if args < 0 or json.type_of(args) != "object" or not json.object_has(args, key):
+        return fallback
+    node := json.object_get(args, key)
+    if json.type_of(node) != "bool":
+        return fallback
+    return json.get_bool(node)
+
+# resolve a vault-relative path, turning the vault error into a plain
+# message error.
+fn resolve_path(root: String, rel: String) -> String!:
+    resolved := vault.resolve(root, rel)
+    if resolved.is_err:
+        fail resolved.err.message
+    return resolved.ok
+
+# ---------------------------------------------------------------
+# write_note
+# ---------------------------------------------------------------
+
+fn handle_write_note(root: String, args: Int) -> tools.ToolResult:
+    result := write_note_inner(root, args)
+    if result.is_err:
+        return tools.fail_result(result.err)
+    return result.ok
+
+fn write_note_inner(root: String, args: Int) -> tools.ToolResult!:
+    rel := require_non_empty(args, "path")!
+    content := require_string(args, "content")!
+    mode := optional_string(args, "mode", "overwrite")
+    if not one_of(mode, WRITE_MODES):
+        fail "invalid mode: " + mode + " (expected overwrite, append or prepend)"
+    mut fields := -1
+    if json.type_of(args) == "object" and json.object_has(args, "frontmatter"):
+        node := json.object_get(args, "frontmatter")
+        if json.type_of(node) != "object":
+            fail "frontmatter must be an object"
+        fields = node
+    abs := resolve_path(root, rel)!
+    parent := path.dir(abs)
+    if not fs.make_dirs(parent):
+        fail "cannot create directory: " + parent
+    mut final := content
+    if mode == "overwrite":
+        if fields >= 0:
+            split := frontmatter.split(content)
+            final = frontmatter.merge(split.raw, fields) + split.body
+    elif mode == "append":
+        if fs.exists(abs):
+            final = (fs.read(abs) catch "") + content
+    else:
+        if fs.exists(abs):
+            final = content + (fs.read(abs) catch "")
+    written := fs.write_atomic(abs, final)
+    if written.is_err:
+        fail "cannot write note: " + rel
+    return tools.text("Successfully wrote note: " + rel + " (mode: " + mode + ")")
+
+# ---------------------------------------------------------------
+# patch_note
+# ---------------------------------------------------------------
+
+struct Patch:
+    pub ok: Bool
+    pub content: String
+    pub match_count: Int
+    pub message: String
+
+# number of non-overlapping occurrences of needle in haystack.
+fn count_matches(haystack: String, needle: String) -> Int:
+    return strings.count(haystack, needle)
+
+# replace only the first occurrence of old.
+fn replace_first(s: String, old: String, replacement: String) -> String:
+    idx := s.index_of(old)
+    if idx < 0:
+        return s
+    return s.substring(0, idx) + replacement + s.substring(idx + old.len(), s.len())
+
+# the pure patch matcher: decide and apply, without touching the disk.
+fn apply_patch(content: String, old: String, replacement: String, replace_all: Bool) -> Patch:
+    if old == "":
+        return Patch(false, content, 0, "oldString must not be empty")
+    matches := count_matches(content, old)
+    if matches == 0:
+        return Patch(false, content, 0, "oldString not found in note")
+    if matches > 1 and not replace_all:
+        return Patch(false, content, matches, "oldString found {matches} times; set replaceAll to true or provide a more unique oldString")
+    if replace_all:
+        return Patch(true, content.replace(old, replacement), matches, "Replaced {matches} occurrences")
+    return Patch(true, replace_first(content, old, replacement), 1, "Replaced 1 occurrence")
+
+fn patch_json(success: Bool, rel: String, message: String, match_count: Int) -> String:
+    obj := json.make_object()
+    json.object_set(obj, "success", json.make_bool(success))
+    json.object_set(obj, "path", json.make_string(rel))
+    json.object_set(obj, "message", json.make_string(message))
+    json.object_set(obj, "matchCount", json.make_int(match_count))
+    return json.encode(obj)
+
+fn handle_patch_note(root: String, args: Int) -> tools.ToolResult:
+    result := patch_note_inner(root, args)
+    if result.is_err:
+        return tools.fail_result(result.err)
+    return result.ok
+
+fn patch_note_inner(root: String, args: Int) -> tools.ToolResult!:
+    rel := require_non_empty(args, "path")!
+    old := require_non_empty(args, "oldString")!
+    replacement := require_string(args, "newString")!
+    replace_all := optional_bool(args, "replaceAll", false)
+    abs := resolve_path(root, rel)!
+    if not fs.exists(abs) or fs.is_dir(abs):
+        return tools.fail_result(patch_json(false, rel, "note not found: " + rel, 0))
+    content := fs.read(abs)!
+    outcome := apply_patch(content, old, replacement, replace_all)
+    if not outcome.ok:
+        return tools.fail_result(patch_json(false, rel, outcome.message, outcome.match_count))
+    written := fs.write_atomic(abs, outcome.content)
+    if written.is_err:
+        return tools.fail_result(patch_json(false, rel, "cannot write note: " + rel, 0))
+    return tools.text(patch_json(true, rel, outcome.message, outcome.match_count))
+
+# ---------------------------------------------------------------
+# delete_note
+# ---------------------------------------------------------------
+
+# a collision-free name for a file moved into a shared trash folder:
+# note.md -> note-1.md, README -> README-1.
+fn collision_name(name: String, n: Int) -> String:
+    dot := name.last_index_of(".")
+    if dot > 0:
+        return name.substring(0, dot) + "-{n}" + name.substring(dot, name.len())
+    return name + "-{n}"
+
+fn available_path(dir: String, name: String) -> String:
+    mut candidate := dir + "/" + name
+    mut n := 1
+    while fs.exists(candidate):
+        candidate = dir + "/" + collision_name(name, n)
+        n += 1
+    return candidate
+
+fn handle_delete_note(root: String, args: Int) -> tools.ToolResult:
+    result := delete_note_inner(root, args)
+    if result.is_err:
+        return tools.fail_result(result.err)
+    return result.ok
+
+fn delete_note_inner(root: String, args: Int) -> tools.ToolResult!:
+    rel := require_non_empty(args, "path")!
+    confirm := require_non_empty(args, "confirmPath")!
+    trash_mode := optional_string(args, "trashMode", "none")
+    if not one_of(trash_mode, TRASH_MODES):
+        fail "invalid trashMode: " + trash_mode + " (expected none, local or system)"
+    if confirm != rel:
+        fail "confirmPath does not match path"
+    abs := resolve_path(root, rel)!
+    if not fs.exists(abs):
+        fail "note not found: " + rel
+    if trash_mode == "none":
+        if not fs.remove(abs):
+            fail "cannot delete note: " + rel
+        return tools.text("Successfully deleted note: " + rel)
+    base := vault.clean_root(root)
+    normalized := vault.relative(base, abs)
+    if trash_mode == "local":
+        # .trash is hidden, so build the destination from the vault root
+        # instead of going through vault.resolve.
+        dest := base + "/.trash/" + normalized
+        if not fs.make_dirs(path.dir(dest)):
+            fail "cannot create local trash directory: " + path.dir(dest)
+        if not fs.rename(abs, dest):
+            fail "cannot move note to local trash: " + rel
+        return tools.text("Successfully moved note to local trash: " + rel)
+    trash := os.home_dir() + "/.Trash"
+    if not fs.make_dirs(trash):
+        fail "cannot create system trash directory: " + trash
+    dest := available_path(trash, strings.after_last(normalized, "/"))
+    if not fs.rename(abs, dest):
+        fail "cannot move note to system trash: " + rel
+    return tools.text("Successfully moved note to system trash: " + rel)
+
+# ---------------------------------------------------------------
+# move_note
+# ---------------------------------------------------------------
+
+fn handle_move_note(root: String, args: Int) -> tools.ToolResult:
+    result := move_note_inner(root, args)
+    if result.is_err:
+        return tools.fail_result(result.err)
+    return result.ok
+
+fn move_note_inner(root: String, args: Int) -> tools.ToolResult!:
+    old_rel := require_non_empty(args, "oldPath")!
+    new_rel := require_non_empty(args, "newPath")!
+    overwrite := optional_bool(args, "overwrite", false)
+    if not vault.is_note(old_rel) or not vault.is_note(new_rel):
+        fail "both paths must be notes (.md, .markdown, .txt, .base or .canvas)"
+    old_abs := resolve_path(root, old_rel)!
+    new_abs := resolve_path(root, new_rel)!
+    if old_abs == new_abs:
+        fail "source and destination are the same: " + old_rel
+    if not fs.exists(old_abs):
+        fail "note not found: " + old_rel
+    if fs.exists(new_abs) and not overwrite:
+        fail "destination already exists: " + new_rel + " (set overwrite to true to replace it)"
+    if not fs.make_dirs(path.dir(new_abs)):
+        fail "cannot create directory: " + path.dir(new_abs)
+    if not fs.rename(old_abs, new_abs):
+        fail "cannot move note: " + old_rel + " -> " + new_rel
+    return tools.text("Successfully moved note: " + old_rel + " -> " + new_rel)
+
+# ---------------------------------------------------------------
+# move_file
+# ---------------------------------------------------------------
+
+fn move_file_json(success: Bool, old_rel: String, new_rel: String, message: String) -> String:
+    obj := json.make_object()
+    json.object_set(obj, "success", json.make_bool(success))
+    json.object_set(obj, "oldPath", json.make_string(old_rel))
+    json.object_set(obj, "newPath", json.make_string(new_rel))
+    json.object_set(obj, "message", json.make_string(message))
+    return json.encode(obj)
+
+fn handle_move_file(root: String, args: Int) -> tools.ToolResult:
+    result := move_file_inner(root, args)
+    if result.is_err:
+        return tools.fail_result(result.err)
+    return result.ok
+
+fn move_file_inner(root: String, args: Int) -> tools.ToolResult!:
+    old_rel := require_non_empty(args, "oldPath")!
+    new_rel := require_non_empty(args, "newPath")!
+    confirm_old := require_non_empty(args, "confirmOldPath")!
+    confirm_new := require_non_empty(args, "confirmNewPath")!
+    overwrite := optional_bool(args, "overwrite", false)
+    if confirm_old != old_rel:
+        return tools.fail_result(move_file_json(false, old_rel, new_rel, "confirmOldPath does not match oldPath"))
+    if confirm_new != new_rel:
+        return tools.fail_result(move_file_json(false, old_rel, new_rel, "confirmNewPath does not match newPath"))
+    old_abs := resolve_path(root, old_rel)!
+    new_abs := resolve_path(root, new_rel)!
+    if old_abs == new_abs:
+        return tools.fail_result(move_file_json(false, old_rel, new_rel, "source and destination are the same"))
+    if not fs.exists(old_abs):
+        return tools.fail_result(move_file_json(false, old_rel, new_rel, "file not found: " + old_rel))
+    if fs.exists(new_abs) and not overwrite:
+        return tools.fail_result(move_file_json(false, old_rel, new_rel, "destination already exists: " + new_rel + " (set overwrite to true to replace it)"))
+    if not fs.make_dirs(path.dir(new_abs)):
+        return tools.fail_result(move_file_json(false, old_rel, new_rel, "cannot create directory: " + path.dir(new_abs)))
+    if not fs.rename(old_abs, new_abs):
+        return tools.fail_result(move_file_json(false, old_rel, new_rel, "cannot move file: " + old_rel + " -> " + new_rel))
+    return tools.text(move_file_json(true, old_rel, new_rel, "Successfully moved file: " + old_rel + " -> " + new_rel))
+
+# ---------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------
+
+test "count_matches counts non-overlapping occurrences":
+    assert_eq(count_matches("aaaa", "aa"), 2)
+    assert_eq(count_matches("abcabc", "abc"), 2)
+    assert_eq(count_matches("abc", "x"), 0)
+
+test "replace_first replaces only the first occurrence":
+    assert_eq(replace_first("one two one", "one", "1"), "1 two one")
+    assert_eq(replace_first("abc", "x", "y"), "abc")
+
+test "apply_patch rejects an empty oldString":
+    outcome := apply_patch("text", "", "x", true)
+    assert(not outcome.ok)
+    assert_eq(outcome.match_count, 0)
+    assert_eq(outcome.content, "text")
+
+test "apply_patch replaces a single match":
+    outcome := apply_patch("hello world", "world", "there", false)
+    assert(outcome.ok)
+    assert_eq(outcome.content, "hello there")
+    assert_eq(outcome.match_count, 1)
+
+test "apply_patch refuses an ambiguous match":
+    outcome := apply_patch("a b a", "a", "x", false)
+    assert(not outcome.ok)
+    assert_eq(outcome.match_count, 2)
+    assert_eq(outcome.content, "a b a")
+
+test "apply_patch replaces every match when asked":
+    outcome := apply_patch("a b a", "a", "x", true)
+    assert(outcome.ok)
+    assert_eq(outcome.content, "x b x")
+    assert_eq(outcome.match_count, 2)
+
+test "collision_name suffixes before the extension":
+    assert_eq(collision_name("note.md", 1), "note-1.md")
+    assert_eq(collision_name("notes/a.md", 2), "notes/a-2.md")
+    assert_eq(collision_name("README", 3), "README-3")
+
+test "write_note merges frontmatter on overwrite":
+    root := fs.make_temp_dir("pith-mcpvault-notes-write-")!
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    fields := json.make_object()
+    json.object_set(fields, "status", json.make_string("done"))
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    json.object_set(args, "content", json.make_string("---\ntitle: A\n---\nbody\n"))
+    json.object_set(args, "frontmatter", fields)
+    result := handle_write_note(root, args)
+    assert(not result.is_error)
+    assert_eq(result.text, "Successfully wrote note: note.md (mode: overwrite)")
+    assert_eq(fs.read(root + "/note.md")!, "---\ntitle: A\nstatus: done\n---\nbody\n")
+
+test "write_note appends and prepends":
+    root := fs.make_temp_dir("pith-mcpvault-notes-write-")!
+    assert(fs.write(root + "/note.md", "middle")!)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    append_args := json.make_object()
+    json.object_set(append_args, "path", json.make_string("note.md"))
+    json.object_set(append_args, "content", json.make_string("-end"))
+    json.object_set(append_args, "mode", json.make_string("append"))
+    assert(not handle_write_note(root, append_args).is_error)
+    prepend_args := json.make_object()
+    json.object_set(prepend_args, "path", json.make_string("note.md"))
+    json.object_set(prepend_args, "content", json.make_string("start-"))
+    json.object_set(prepend_args, "mode", json.make_string("prepend"))
+    assert(not handle_write_note(root, prepend_args).is_error)
+    assert_eq(fs.read(root + "/note.md")!, "start-middle-end")
+
+test "patch_note rewrites a note through the handler":
+    root := fs.make_temp_dir("pith-mcpvault-notes-write-")!
+    assert(fs.write(root + "/note.md", "alpha beta alpha")!)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    json.object_set(args, "oldString", json.make_string("beta"))
+    json.object_set(args, "newString", json.make_string("gamma"))
+    result := handle_patch_note(root, args)
+    assert(not result.is_error)
+    assert_eq(fs.read(root + "/note.md")!, "alpha gamma alpha")
+
+test "patch_note reports an ambiguous match":
+    root := fs.make_temp_dir("pith-mcpvault-notes-write-")!
+    assert(fs.write(root + "/note.md", "alpha beta alpha")!)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    json.object_set(args, "oldString", json.make_string("alpha"))
+    json.object_set(args, "newString", json.make_string("x"))
+    result := handle_patch_note(root, args)
+    assert(result.is_error)
+    assert(result.text.contains("\"matchCount\":2"))
+    assert_eq(fs.read(root + "/note.md")!, "alpha beta alpha")
+
+test "delete_note moves a note to the local trash":
+    root := fs.make_temp_dir("pith-mcpvault-notes-write-")!
+    assert(fs.make_dirs(root + "/a"))
+    assert(fs.write(root + "/a/note.md", "x")!)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("a/note.md"))
+    json.object_set(args, "confirmPath", json.make_string("a/note.md"))
+    json.object_set(args, "trashMode", json.make_string("local"))
+    result := handle_delete_note(root, args)
+    assert(not result.is_error)
+    assert(not fs.exists(root + "/a/note.md"))
+    assert(fs.exists(root + "/.trash/a/note.md"))
+
+test "delete_note refuses a mismatched confirmation":
+    root := fs.make_temp_dir("pith-mcpvault-notes-write-")!
+    assert(fs.write(root + "/note.md", "x")!)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    json.object_set(args, "confirmPath", json.make_string("other.md"))
+    result := handle_delete_note(root, args)
+    assert(result.is_error)
+    assert(fs.exists(root + "/note.md"))
+
+test "move_note requires note extensions and moves the file":
+    root := fs.make_temp_dir("pith-mcpvault-notes-write-")!
+    assert(fs.write(root + "/a.md", "x")!)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    bad := json.make_object()
+    json.object_set(bad, "oldPath", json.make_string("a.md"))
+    json.object_set(bad, "newPath", json.make_string("a.png"))
+    assert(handle_move_note(root, bad).is_error)
+    args := json.make_object()
+    json.object_set(args, "oldPath", json.make_string("a.md"))
+    json.object_set(args, "newPath", json.make_string("dir/b.md"))
+    result := handle_move_note(root, args)
+    assert(not result.is_error)
+    assert(not fs.exists(root + "/a.md"))
+    assert_eq(fs.read(root + "/dir/b.md")!, "x")
+
+test "move_file needs both confirmations":
+    root := fs.make_temp_dir("pith-mcpvault-notes-write-")!
+    buf := bytes.buffer()
+    assert(buf.write_byte(0)! > 0)
+    assert(buf.write_byte(255)! > 0) # not valid utf-8, so only a binary-safe move keeps it
+    assert(buf.write_string_utf8("img")! > 0)
+    binary := buf.bytes()
+    assert(fs.write_bytes(root + "/img.bin", binary)!)
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    bad := json.make_object()
+    json.object_set(bad, "oldPath", json.make_string("img.bin"))
+    json.object_set(bad, "newPath", json.make_string("moved.bin"))
+    json.object_set(bad, "confirmOldPath", json.make_string("img.bin"))
+    json.object_set(bad, "confirmNewPath", json.make_string("other.bin"))
+    assert(handle_move_file(root, bad).is_error)
+    args := json.make_object()
+    json.object_set(args, "oldPath", json.make_string("img.bin"))
+    json.object_set(args, "newPath", json.make_string("moved.bin"))
+    json.object_set(args, "confirmOldPath", json.make_string("img.bin"))
+    json.object_set(args, "confirmNewPath", json.make_string("moved.bin"))
+    result := handle_move_file(root, args)
+    assert(not result.is_error)
+    assert(result.text.contains("\"success\":true"))
+    assert(bytes.eq(fs.read_bytes(root + "/moved.bin")!, binary))
+
+test "tools exposes the five write tools with valid schemas":
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    group := tools()
+    assert_eq(group.len(), 5)
+    for name in ["write_note", "patch_note", "delete_note", "move_note", "move_file"]:
+        assert(tools.index_of(group, name) >= 0)
+    for tool in group:
+        assert(json.parse(tool.schema) >= 0)

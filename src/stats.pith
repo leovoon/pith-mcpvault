@@ -1,5 +1,367 @@
+# vault statistics, note metadata and batch reads.
+#
+# these tools only read the vault: they walk it, stat files and split
+# frontmatter, and never write anything back.
+
+import std.collections as collections
+import std.fs as fs
+import std.json as json
+import std.yaml as yaml
 import tools as tools
+import vault as vault
+import frontmatter as frontmatter
+
+# one file in the recently-modified list of get_vault_stats.
+struct RecentFile:
+    path: String
+    modified: Int
+    size: Int
 
 # tool group: stats
 pub fn tools() -> List[tools.Tool]:
-    return []
+    return [
+        tools.Tool(
+            "get_notes_info",
+            "Get metadata for notes without reading full content. Returns one entry per requested path; a path that is missing or access-denied comes back as {{ path, error }}",
+            get_notes_info_schema(),
+            handle_get_notes_info,
+        ),
+        tools.Tool(
+            "get_vault_stats",
+            "Get vault statistics including total notes, folders, size, and recently modified files. Useful for understanding vault scope before batch operations.",
+            get_vault_stats_schema(),
+            handle_get_vault_stats,
+        ),
+        tools.Tool(
+            "read_multiple_notes",
+            "Read multiple notes in a batch (max 10 files)",
+            read_multiple_notes_schema(),
+            handle_read_multiple_notes,
+        ),
+    ]
+
+fn get_notes_info_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"paths\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"description\":\"Array of note paths to get info for\"}}}},\"required\":[\"paths\"]}}"
+
+fn get_vault_stats_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"recentCount\":{{\"type\":\"number\",\"description\":\"Number of recently modified files to return (default: 5)\",\"default\":5}}}}}}"
+
+fn read_multiple_notes_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"paths\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"description\":\"Array of note paths to read\",\"maxItems\":10}},\"includeContent\":{{\"type\":\"boolean\",\"description\":\"Include note content (default: true)\",\"default\":true}},\"includeFrontmatter\":{{\"type\":\"boolean\",\"description\":\"Include frontmatter (default: true)\",\"default\":true}}}},\"required\":[\"paths\"]}}"
+
+# append { path, error } to a json array.
+fn push_error(out: Int, path: String, message: String):
+    entry := json.make_object()
+    json.object_set(entry, "path", json.make_string(path))
+    json.object_set(entry, "error", json.make_string(message))
+    json.array_push(out, entry)
+
+# the paths argument as an array handle, or -1 when it is missing or not an
+# array of strings.
+fn paths_argument(args: Int) -> Int:
+    paths := json.object_get_array(args, "paths")
+    if paths < 0 or json.type_of(paths) != "array":
+        return -1
+    return paths
+
+# number of real directories under root, skipping hidden ones and the root
+# itself. fs.walk returns the root as its first entry.
+fn count_folders(root: String) -> Int:
+    entries := fs.walk(root) catch []
+    mut count := 0
+    for entry in entries:
+        if not entry.is_dir:
+            continue
+        rel := vault.relative(root, entry.path)
+        if rel == "":
+            continue
+        if vault.is_hidden_path(rel):
+            continue
+        count += 1
+    return count
+
+# newest first, for the recent list.
+fn recent_newer(a: RecentFile, b: RecentFile) -> Bool:
+    return a.modified > b.modified
+
+# the yaml lines of a frontmatter block, fences excluded.
+fn frontmatter_yaml(raw: String) -> String:
+    lines := raw.split("\n")
+    mut out: List[String] := []
+    for line, i in lines:
+        if i == 0:
+            continue
+        if line.trim() == "---" or line.trim() == "...":
+            continue
+        out.push(line)
+    return out.join("\n")
+
+# convert a yaml node tree into json nodes, so frontmatter can be embedded
+# in a json reply.
+fn yaml_to_json(handle: Int) -> Int:
+    kind := yaml.type_of(handle)
+    if kind == "map":
+        obj := json.make_object()
+        for key in yaml.keys(handle):
+            json.object_set(obj, key, yaml_to_json(yaml.get_value(handle, key)))
+        return obj
+    if kind == "seq":
+        arr := json.make_array()
+        for i in 0..yaml.array_len(handle):
+            json.array_push(arr, yaml_to_json(yaml.array_get(handle, i)))
+        return arr
+    if kind == "string":
+        return json.make_string(yaml.scalar_string(handle))
+    if kind == "int":
+        return json.make_int(yaml.scalar_int(handle))
+    if kind == "float":
+        return json.make_float(yaml.scalar_float(handle))
+    if kind == "bool":
+        return json.make_bool(yaml.scalar_bool(handle))
+    return json.make_null()
+
+# parse a raw frontmatter block into a json object. invalid yaml and an
+# absent block both come back as an empty object, the same way a reader
+# would see a note with no usable metadata.
+fn frontmatter_to_json(raw: String) -> Int:
+    if raw == "":
+        return json.make_object()
+    scope := yaml.open_scope()
+    handle := yaml.parse(frontmatter_yaml(raw))
+    mut out := json.make_object()
+    if handle >= 0:
+        out = yaml_to_json(handle)
+    yaml.close_scope(scope)
+    return out
+
+fn handle_get_notes_info(root: String, args: Int) -> tools.ToolResult:
+    if args < 0 or json.type_of(args) != "object":
+        return tools.fail_result("missing arguments")
+    paths := paths_argument(args)
+    if paths < 0:
+        return tools.fail_result("paths must be an array of strings")
+    out := json.make_array()
+    for i in 0..json.array_len(paths):
+        node := json.array_get(paths, i)
+        if json.type_of(node) != "string":
+            push_error(out, "", "path must be a string")
+            continue
+        rel := json.get_string(node).trim()
+        resolved := vault.resolve(root, rel)
+        if resolved.is_err:
+            push_error(out, rel, resolved.err.message)
+            continue
+        path := resolved.ok
+        if not vault.is_note(rel):
+            push_error(out, rel, "not a note file: " + rel)
+            continue
+        if not fs.exists(path):
+            push_error(out, rel, "File not found: " + rel)
+            continue
+        if fs.is_dir(path):
+            push_error(out, rel, "cannot read directory as file: " + rel)
+            continue
+        info := fs.info(path)
+        if info.is_err:
+            push_error(out, rel, info.err)
+            continue
+        size := fs.size(path) catch info.ok.size
+        modified := fs.modified(path) catch 0
+        content := fs.read(path)
+        if content.is_err:
+            push_error(out, rel, content.err)
+            continue
+        split := frontmatter.split(content.ok)
+        entry := json.make_object()
+        json.object_set(entry, "path", json.make_string(rel))
+        json.object_set(entry, "size", json.make_int(size))
+        json.object_set(entry, "modified", json.make_int(modified))
+        json.object_set(entry, "hasFrontmatter", json.make_bool(split.has))
+        json.array_push(out, entry)
+    return tools.text(json.encode(out))
+
+fn handle_get_vault_stats(root: String, args: Int) -> tools.ToolResult:
+    mut recent_count := 5
+    if args >= 0:
+        if json.type_of(args) != "object":
+            return tools.fail_result("arguments must be an object")
+        recent_count = json.object_get_int_or(args, "recentCount", 5)
+    if recent_count < 0:
+        recent_count = 0
+
+    notes := vault.walk_notes(root)
+    files := vault.walk_files(root)
+    mut total_size := 0
+    mut recent: List[RecentFile] := []
+    for rel in files:
+        resolved := vault.resolve(root, rel)
+        if resolved.is_err:
+            continue
+        path := resolved.ok
+        size := fs.size(path) catch 0
+        modified := fs.modified(path) catch 0
+        total_size += size
+        recent.push(RecentFile(rel, modified, size))
+
+    ordered := collections.sort_by(recent, recent_newer)
+    recent_json := json.make_array()
+    for item, i in ordered:
+        if i >= recent_count:
+            break
+        entry := json.make_object()
+        json.object_set(entry, "path", json.make_string(item.path))
+        json.object_set(entry, "modified", json.make_int(item.modified))
+        json.object_set(entry, "size", json.make_int(item.size))
+        json.array_push(recent_json, entry)
+
+    result := json.make_object()
+    json.object_set(result, "notes", json.make_int(notes.len()))
+    json.object_set(result, "folders", json.make_int(count_folders(root)))
+    json.object_set(result, "size", json.make_int(total_size))
+    json.object_set(result, "recent", recent_json)
+    return tools.text(json.encode(result))
+
+fn handle_read_multiple_notes(root: String, args: Int) -> tools.ToolResult:
+    if args < 0 or json.type_of(args) != "object":
+        return tools.fail_result("missing arguments")
+    paths := paths_argument(args)
+    if paths < 0:
+        return tools.fail_result("paths must be an array of strings")
+    if json.array_len(paths) > 10:
+        return tools.fail_result("Maximum 10 files per batch read request")
+    include_content := json.object_get_bool_or(args, "includeContent", true)
+    include_frontmatter := json.object_get_bool_or(args, "includeFrontmatter", true)
+
+    ok := json.make_array()
+    err := json.make_array()
+    for i in 0..json.array_len(paths):
+        node := json.array_get(paths, i)
+        if json.type_of(node) != "string":
+            push_error(err, "", "path must be a string")
+            continue
+        rel := json.get_string(node).trim()
+        resolved := vault.resolve(root, rel)
+        if resolved.is_err:
+            push_error(err, rel, resolved.err.message)
+            continue
+        path := resolved.ok
+        if not vault.is_note(rel):
+            push_error(err, rel, "not a note file: " + rel)
+            continue
+        if not fs.exists(path):
+            push_error(err, rel, "File not found: " + rel)
+            continue
+        if fs.is_dir(path):
+            push_error(err, rel, "cannot read directory as file: " + rel)
+            continue
+        content := fs.read(path)
+        if content.is_err:
+            push_error(err, rel, content.err)
+            continue
+        split := frontmatter.split(content.ok)
+        entry := json.make_object()
+        json.object_set(entry, "path", json.make_string(rel))
+        if include_frontmatter:
+            json.object_set(entry, "frontmatter", frontmatter_to_json(split.raw))
+        if include_content:
+            json.object_set(entry, "content", json.make_string(split.body))
+        json.array_push(ok, entry)
+
+    result := json.make_object()
+    json.object_set(result, "ok", ok)
+    json.object_set(result, "err", err)
+    return tools.text(json.encode(result))
+
+test "tool schemas are valid json":
+    scope := json.open_scope()
+    group := tools()
+    assert_eq(group.len(), 3)
+    for tool in group:
+        assert(json.parse(tool.schema) >= 0)
+    json.close_scope(scope)
+
+test "frontmatter_yaml drops the fences":
+    raw := "---\ntitle: A\ntags: [x, y]\n---\n"
+    assert_eq(frontmatter_yaml(raw), "title: A\ntags: [x, y]")
+
+test "frontmatter_to_json converts scalars and sequences":
+    obj := frontmatter_to_json("---\ntitle: A\ndraft: true\ncount: 3\ntags: [x, y]\n---\n")
+    assert_eq(json.object_get_string(obj, "title"), "A")
+    assert(json.object_get_bool(obj, "draft"))
+    assert_eq(json.object_get_int(obj, "count"), 3)
+    tags := json.object_get_array(obj, "tags")
+    assert_eq(json.array_len(tags), 2)
+    assert_eq(json.get_string(json.array_get(tags, 1)), "y")
+
+test "frontmatter_to_json tolerates missing or invalid blocks":
+    assert_eq(json.object_member_count(frontmatter_to_json("")), 0)
+    assert_eq(json.object_member_count(frontmatter_to_json("---\n: bad\n---\n")), 0)
+
+test "recent_newer orders newest first":
+    older := RecentFile("a.md", 10, 1)
+    newer := RecentFile("b.md", 20, 2)
+    assert(recent_newer(newer, older))
+    assert(not recent_newer(older, newer))
+
+test "count_folders skips hidden directories and the root":
+    dir := fs.make_temp_dir("pith-stats-")!
+    assert(fs.make_dir(dir + "/A"))
+    assert(fs.make_dir(dir + "/A/B"))
+    assert(fs.make_dir(dir + "/.hidden"))
+    fs.write(dir + "/A/n.md", "x")!
+    assert_eq(count_folders(dir), 2)
+    fs.remove_tree(dir)
+
+test "get_vault_stats walks the vault":
+    dir := fs.make_temp_dir("pith-stats-")!
+    assert(fs.make_dir(dir + "/A"))
+    fs.write(dir + "/one.md", "12345")!
+    fs.write(dir + "/A/two.md", "123")!
+    fs.write(dir + "/A/pic.png", "12")!
+    scope := json.open_scope()
+    args := json.parse("{{\"recentCount\":1}}")
+    result := handle_get_vault_stats(dir, args)
+    assert(not result.is_error)
+    parsed := json.parse(result.text)
+    assert_eq(json.object_get_int(parsed, "notes"), 2)
+    assert_eq(json.object_get_int(parsed, "folders"), 1)
+    assert_eq(json.object_get_int(parsed, "size"), 10)
+    recent := json.object_get_array(parsed, "recent")
+    assert_eq(json.array_len(recent), 1)
+    first := json.array_get(recent, 0)
+    recent_path := json.object_get_string(first, "path")
+    assert(recent_path == "one.md" or recent_path == "A/two.md" or recent_path == "A/pic.png")
+    assert(json.object_get_int(first, "size") > 0)
+    json.close_scope(scope)
+    fs.remove_tree(dir)
+
+test "read_multiple_notes splits ok and err":
+    dir := fs.make_temp_dir("pith-stats-")!
+    fs.write(dir + "/note.md", "---\ntitle: A\n---\nbody\n")!
+    scope := json.open_scope()
+    args := json.parse("{{\"paths\":[\"note.md\",\"missing.md\"],\"includeContent\":true,\"includeFrontmatter\":true}}")
+    result := handle_read_multiple_notes(dir, args)
+    assert(not result.is_error)
+    parsed := json.parse(result.text)
+    ok := json.object_get_array(parsed, "ok")
+    err := json.object_get_array(parsed, "err")
+    assert_eq(json.array_len(ok), 1)
+    assert_eq(json.array_len(err), 1)
+    entry := json.array_get(ok, 0)
+    assert_eq(json.object_get_string(entry, "path"), "note.md")
+    assert_eq(json.object_get_string(entry, "content"), "body\n")
+    fm := json.object_get_object(entry, "frontmatter")
+    assert_eq(json.object_get_string(fm, "title"), "A")
+    failed := json.array_get(err, 0)
+    assert_eq(json.object_get_string(failed, "path"), "missing.md")
+    json.close_scope(scope)
+    fs.remove_tree(dir)
+
+test "read_multiple_notes rejects more than ten paths":
+    dir := fs.make_temp_dir("pith-stats-")!
+    scope := json.open_scope()
+    args := json.parse("{{\"paths\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"j\",\"k\"]}}")
+    result := handle_read_multiple_notes(dir, args)
+    assert(result.is_error)
+    json.close_scope(scope)
+    fs.remove_tree(dir)

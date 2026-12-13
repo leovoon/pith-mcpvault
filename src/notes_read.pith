@@ -1,5 +1,513 @@
+# note-reading tools: full note, heading outline, and line ranges.
+#
+# every path goes through vault.resolve, so absolute paths, ".." escapes and
+# hidden/reserved entries are rejected before the filesystem is touched.
+#
+# read_note accepts MCPVault's prettyPrint argument for compatibility but always
+# emits compact JSON: the result is JSON text either way, and keeping one
+# encoding makes the output byte-identical for a given note.
+
+import std.json as json
+import std.fs as fs
+import std.strings as strings
+import frontmatter as frontmatter
 import tools as tools
+import vault as vault
 
 # tool group: notes_read
 pub fn tools() -> List[tools.Tool]:
-    return []
+    return [
+        tools.Tool("read_note", "Read a note from the Obsidian vault. Returns JSON text with the frontmatter fields and the body. prettyPrint is accepted for compatibility but the output stays compact.", read_note_schema(), handle_read_note),
+        tools.Tool("get_note_outline", "Get the ATX heading structure of a note as a JSON array of level, title and line entries, skipping fenced code blocks. Line numbers are 1-based.", get_note_outline_schema(), handle_get_note_outline),
+        tools.Tool("read_note_lines", "Read a 1-based inclusive line range from a note as a JSON array of line and text entries. Bounds are clamped to the file; start and end default to the whole file.", read_note_lines_schema(), handle_read_note_lines),
+    ]
+
+fn read_note_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Path to the note relative to the vault root\"}},\"prettyPrint\":{{\"type\":\"boolean\",\"description\":\"Accepted for MCPVault compatibility; the output stays compact JSON\",\"default\":false}}}},\"required\":[\"path\"]}}"
+
+fn get_note_outline_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Path to the note relative to the vault root\"}}}},\"required\":[\"path\"]}}"
+
+fn read_note_lines_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Path to the note relative to the vault root\"}},\"start\":{{\"type\":\"integer\",\"description\":\"First line to read (1-based, inclusive). Defaults to 1.\"}},\"end\":{{\"type\":\"integer\",\"description\":\"Last line to read (1-based, inclusive). Defaults to the last line.\"}}}},\"required\":[\"path\"]}}"
+
+# ---------------------------------------------------------------------
+# path + argument plumbing
+# ---------------------------------------------------------------------
+
+# resolve a vault-relative path and make sure it names a readable note.
+# the error is a plain message so handlers can return it directly.
+fn resolve_note(root: String, rel: String) -> String!String:
+    resolved := vault.resolve(root, rel)
+    if resolved.is_err:
+        fail resolved.err.message
+    path := resolved.ok
+    if not vault.is_note(path):
+        fail "not a note file: " + rel
+    if not fs.exists(path):
+        fail "file not found: " + rel
+    if fs.is_dir(path):
+        fail "cannot read directory as file: " + rel
+    return path
+
+# the arguments object, or a tool error when the call sent none.
+fn has_arguments(args: Int) -> Bool:
+    return args >= 0 and json.type_of(args) == "object"
+
+# keep value inside [low, high].
+fn clamp(value: Int, low: Int, high: Int) -> Int:
+    if high < low:
+        return low
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+# ---------------------------------------------------------------------
+# frontmatter -> JSON object
+# ---------------------------------------------------------------------
+
+struct FmEntry:
+    key: String
+    value: String
+
+# top-level "key: value" lines of a frontmatter block, fences excluded.
+# indented lines (nested maps, block-list items, continuations), comments
+# and list markers are not keys.
+fn top_level_entries(raw: String) -> List[FmEntry]:
+    mut out: List[FmEntry] := []
+    for line, i in raw.split("\n"):
+        if i == 0:
+            continue
+        trimmed := line.trim()
+        if trimmed == "" or trimmed == "---" or trimmed == "...":
+            continue
+        if line.starts_with(" ") or line.starts_with("\t"):
+            continue
+        if trimmed.starts_with("#") or trimmed.starts_with("- "):
+            continue
+        pair := strings.split_once(line, ":")
+        if not pair.found:
+            continue
+        key := pair.left.trim()
+        if key == "":
+            continue
+        out.push(FmEntry(key, pair.right.trim()))
+    return out
+
+fn is_true_word(value: String) -> Bool:
+    return value == "true" or value == "True" or value == "TRUE"
+
+fn is_false_word(value: String) -> Bool:
+    return value == "false" or value == "False" or value == "FALSE"
+
+# a plain decimal integer: optional leading "-", digits, no leading zeros
+# (except "0" itself). this keeps "007", "1.5", "2024-01-01" and "+1" as
+# strings instead of guessing.
+fn looks_like_int(value: String) -> Bool:
+    if value.len() == 0:
+        return false
+    mut start := 0
+    if value[0] == "-":
+        start = 1
+        if value.len() == 1:
+            return false
+    if value[start] == "0" and value.len() - start > 1:
+        return false
+    for i in start..value.len():
+        if not strings.is_digit(value[i]):
+            return false
+    return true
+
+# one scalar frontmatter value: quoted text stays a string, true/false
+# become JSON booleans, plain integers become JSON ints, everything else
+# is a JSON string.
+fn scalar_node(value: String) -> Int:
+    v := value.trim()
+    if v.len() >= 2:
+        if (v.starts_with("\"") and v.ends_with("\"")) or (v.starts_with("'") and v.ends_with("'")):
+            return json.make_string(v.substring(1, v.len() - 1))
+    if is_true_word(v):
+        return json.make_bool(true)
+    if is_false_word(v):
+        return json.make_bool(false)
+    if looks_like_int(v):
+        n := parse_int(v) catch:
+            return json.make_string(v)
+        return json.make_int(n)
+    return json.make_string(v)
+
+fn string_array(items: List[String]) -> Int:
+    arr := json.make_array()
+    for item in items:
+        json.array_push(arr, json.make_string(item))
+    return arr
+
+# a key's value: inline "[a, b]" and block "- a" lists become arrays via
+# frontmatter.list_field; everything else is a scalar.
+fn fm_value(raw: String, key: String, value: String) -> Int:
+    if value.starts_with("["):
+        return string_array(frontmatter.list_field(raw, key))
+    if value == "":
+        items := frontmatter.list_field(raw, key)
+        if not items.is_empty():
+            return string_array(items)
+        return json.make_string("")
+    return scalar_node(value)
+
+fn fm_object(raw: String) -> Int:
+    obj := json.make_object()
+    for entry in top_level_entries(raw):
+        json.object_set(obj, entry.key, fm_value(raw, entry.key, entry.value))
+    return obj
+
+# ---------------------------------------------------------------------
+# heading outline
+# ---------------------------------------------------------------------
+
+struct Heading:
+    level: Int
+    title: String
+    line: Int
+
+struct FenceMark:
+    marker: String
+    count: Int
+    trailing: String
+
+# a CommonMark fence line: up to 3 spaces of indent, then 3+ backticks or
+# tildes. the trailing text is the info string (opener) or blanks (closer).
+fn fence_at(line: String) -> FenceMark?:
+    mut i := 0
+    while i < line.len() and i < 3 and line[i] == " ":
+        i += 1
+    if i < line.len() and line[i] == " ":
+        return none
+    if i >= line.len():
+        return none
+    c := line[i]
+    if c != "`" and c != "~":
+        return none
+    mut count := 0
+    while i + count < line.len() and line[i + count] == c:
+        count += 1
+    if count < 3:
+        return none
+    return FenceMark(c, count, line.substring(i + count, line.len()))
+
+# strip a CommonMark ATX closing sequence: trailing #s preceded by a space
+# or tab (or nothing but #s). "Title ##" -> "Title", "C#" stays "C#".
+fn strip_closing_hashes(text: String) -> String:
+    mut end := text.len()
+    while end > 0 and text[end - 1] == "#":
+        end -= 1
+    if end == text.len():
+        return text
+    if end == 0:
+        return ""
+    if text[end - 1] == " " or text[end - 1] == "\t":
+        return strings.trim_right(text.substring(0, end))
+    return text
+
+# an ATX heading at the start of a line (up to 3 spaces indent, 1-6 #s,
+# then whitespace or end of line), or none.
+fn heading_at(line: String) -> Heading?:
+    mut i := 0
+    while i < line.len() and i < 3 and line[i] == " ":
+        i += 1
+    if i < line.len() and line[i] == " ":
+        return none
+    mut level := 0
+    while level < 6 and i + level < line.len() and line[i + level] == "#":
+        level += 1
+    if level == 0:
+        return none
+    mut pos := i + level
+    if pos < line.len():
+        sep := line[pos]
+        if sep != " " and sep != "\t":
+            return none
+        while pos < line.len() and (line[pos] == " " or line[pos] == "\t"):
+            pos += 1
+    title := strip_closing_hashes(line.substring(pos, line.len()).trim())
+    return Heading(level, title, 0)
+
+fn strip_cr(line: String) -> String:
+    if line.ends_with("\r"):
+        return line.substring(0, line.len() - 1)
+    return line
+
+# every ATX heading outside frontmatter and fenced code blocks, with
+# 1-based line numbers in the original file.
+fn parse_headings(text: String) -> List[Heading]:
+    split := frontmatter.split(text)
+    mut offset := 0
+    if split.has:
+        offset = split.raw.split("\n").len()
+    mut out: List[Heading] := []
+    mut fence_marker := ""
+    mut fence_count := 0
+    for raw_line, i in strings.split_keep_empty(split.body, "\n"):
+        line := strip_cr(raw_line)
+        fence := fence_at(line)
+        if fence != none:
+            mark := fence.value()
+            if fence_marker == "":
+                fence_marker = mark.marker
+                fence_count = mark.count
+            elif mark.marker == fence_marker and mark.count >= fence_count and mark.trailing.trim() == "":
+                fence_marker = ""
+                fence_count = 0
+            continue
+        if fence_marker != "":
+            continue
+        heading := heading_at(line)
+        if heading != none:
+            h := heading.value()
+            out.push(Heading(h.level, h.title, offset + i + 1))
+    return out
+
+# ---------------------------------------------------------------------
+# handlers
+# ---------------------------------------------------------------------
+
+fn handle_read_note(root: String, args: Int) -> tools.ToolResult:
+    if not has_arguments(args):
+        return tools.fail_result("missing arguments")
+    if not json.object_has(args, "path"):
+        return tools.fail_result("missing required argument: path")
+    rel := json.object_get_string(args, "path")
+    resolved := resolve_note(root, rel)
+    if resolved.is_err:
+        return tools.fail_result(resolved.err)
+    path := resolved.ok
+    text := fs.read(path) catch:
+        return tools.fail_result("could not read note: " + rel)
+    split := frontmatter.split(text)
+    result := json.make_object()
+    json.object_set(result, "fm", fm_object(split.raw))
+    json.object_set(result, "content", json.make_string(split.body))
+    return tools.text(json.encode(result))
+
+fn handle_get_note_outline(root: String, args: Int) -> tools.ToolResult:
+    if not has_arguments(args):
+        return tools.fail_result("missing arguments")
+    if not json.object_has(args, "path"):
+        return tools.fail_result("missing required argument: path")
+    rel := json.object_get_string(args, "path")
+    resolved := resolve_note(root, rel)
+    if resolved.is_err:
+        return tools.fail_result(resolved.err)
+    path := resolved.ok
+    text := fs.read(path) catch:
+        return tools.fail_result("could not read note: " + rel)
+    arr := json.make_array()
+    for heading in parse_headings(text):
+        item := json.make_object()
+        json.object_set(item, "level", json.make_int(heading.level))
+        json.object_set(item, "title", json.make_string(heading.title))
+        json.object_set(item, "line", json.make_int(heading.line))
+        json.array_push(arr, item)
+    return tools.text(json.encode(arr))
+
+fn handle_read_note_lines(root: String, args: Int) -> tools.ToolResult:
+    if not has_arguments(args):
+        return tools.fail_result("missing arguments")
+    if not json.object_has(args, "path"):
+        return tools.fail_result("missing required argument: path")
+    rel := json.object_get_string(args, "path")
+    resolved := resolve_note(root, rel)
+    if resolved.is_err:
+        return tools.fail_result(resolved.err)
+    path := resolved.ok
+    text := fs.read(path) catch:
+        return tools.fail_result("could not read note: " + rel)
+    lines := strings.split_keep_empty(text, "\n")
+    n := lines.len()
+    mut start := 1
+    if json.object_has(args, "start"):
+        start = json.object_get_int_or(args, "start", 1)
+    mut end := n
+    if json.object_has(args, "end"):
+        end = json.object_get_int_or(args, "end", n)
+    start = clamp(start, 1, n)
+    end = clamp(end, start, n)
+    arr := json.make_array()
+    mut i := start
+    while i <= end:
+        item := json.make_object()
+        json.object_set(item, "line", json.make_int(i))
+        json.object_set(item, "text", json.make_string(strip_cr(lines[i - 1])))
+        json.array_push(arr, item)
+        i += 1
+    return tools.text(json.encode(arr))
+
+# ---------------------------------------------------------------------
+# tests
+# ---------------------------------------------------------------------
+
+test "heading_at reads ATX levels and titles":
+    h1 := heading_at("# Title")
+    assert(h1 != none)
+    assert_eq(h1.value().level, 1)
+    assert_eq(h1.value().title, "Title")
+
+    h3 := heading_at("### Deep ###")
+    assert(h3 != none)
+    assert_eq(h3.value().level, 3)
+    assert_eq(h3.value().title, "Deep")
+
+    h6 := heading_at("###### six")
+    assert(h6 != none)
+    assert_eq(h6.value().level, 6)
+
+test "heading_at rejects non-headings":
+    assert(heading_at("no heading") == none)
+    assert(heading_at("####### seven") == none)
+    assert(heading_at("#hashtag") == none)
+    assert(heading_at("    # four spaces") == none)
+    assert(heading_at("") == none)
+
+test "heading_at keeps a trailing hash without a space":
+    h := heading_at("## C#")
+    assert(h != none)
+    assert_eq(h.value().title, "C#")
+
+test "parse_headings skips fences and tracks 1-based lines":
+    text := "---\ntitle: A\n---\n# One\n```\n# not a heading\n```\n## Two ##\n~~~\n# no\n~~~\n"
+    hs := parse_headings(text)
+    assert_eq(hs.len(), 2)
+    assert_eq(hs[0].level, 1)
+    assert_eq(hs[0].title, "One")
+    assert_eq(hs[0].line, 4)
+    assert_eq(hs[1].level, 2)
+    assert_eq(hs[1].title, "Two")
+    assert_eq(hs[1].line, 8)
+
+test "parse_headings handles unclosed and nested fences":
+    text := "# before\n```\n# inside\n~~~\n# still inside\n```\n# after\n"
+    hs := parse_headings(text)
+    assert_eq(hs.len(), 2)
+    assert_eq(hs[0].title, "before")
+    assert_eq(hs[1].title, "after")
+    assert_eq(hs[1].line, 7)
+
+test "fence_at only accepts 3+ markers and up to 3 spaces":
+    fence := fence_at("```js")
+    assert(fence != none)
+    assert_eq(fence.value().marker, "`")
+    assert_eq(fence.value().count, 3)
+    assert_eq(fence.value().trailing, "js")
+    assert(fence_at("``") == none)
+    assert(fence_at("    ```") == none)
+    assert(fence_at("~~~") != none)
+
+test "looks_like_int only accepts plain decimals":
+    assert(looks_like_int("0"))
+    assert(looks_like_int("42"))
+    assert(looks_like_int("-7"))
+    assert(not looks_like_int(""))
+    assert(not looks_like_int("-"))
+    assert(not looks_like_int("007"))
+    assert(not looks_like_int("1.5"))
+    assert(not looks_like_int("+1"))
+    assert(not looks_like_int("2024-01-01"))
+
+test "clamp keeps values inside the range":
+    assert_eq(clamp(0, 1, 5), 1)
+    assert_eq(clamp(9, 1, 5), 5)
+    assert_eq(clamp(3, 1, 5), 3)
+    assert_eq(clamp(3, 5, 1), 5)
+
+test "top_level_entries skips nested keys and list items":
+    raw := "---\ntitle: A\ntags:\n  - x\n  - y\nauthor:\n  name: B\n---\n"
+    entries := top_level_entries(raw)
+    assert_eq(entries.len(), 3)
+    assert_eq(entries[0].key, "title")
+    assert_eq(entries[0].value, "A")
+    assert_eq(entries[1].key, "tags")
+    assert_eq(entries[1].value, "")
+    assert_eq(entries[2].key, "author")
+
+test "read_note returns frontmatter fields and the body":
+    dir := fs.make_temp_dir("notes-read-")!
+    fs.write(dir + "/note.md", "---\ntitle: Hello\ntags: [a, b]\ncount: 3\ndraft: true\n---\nbody\n")!
+    scope := json.open_scope()
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    result := handle_read_note(dir, args)
+    assert(not result.is_error)
+    parsed := json.parse(result.text)
+    assert_eq(json.object_get_string(parsed, "content"), "body\n")
+    fm := json.object_get(parsed, "fm")
+    assert_eq(json.object_get_string(fm, "title"), "Hello")
+    assert_eq(json.object_get_int(fm, "count"), 3)
+    assert(json.object_get_bool(fm, "draft"))
+    tags := json.object_get_array(fm, "tags")
+    assert_eq(json.array_len(tags), 2)
+    assert_eq(json.get_string(json.array_get(tags, 0)), "a")
+    json.close_scope(scope)
+    assert(fs.remove(dir + "/note.md"))
+    assert(fs.remove_empty_dir(dir))
+
+test "read_note_lines clamps the requested range":
+    dir := fs.make_temp_dir("notes-read-")!
+    fs.write(dir + "/note.md", "one\ntwo\nthree")!
+    scope := json.open_scope()
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    json.object_set(args, "start", json.make_int(2))
+    json.object_set(args, "end", json.make_int(99))
+    result := handle_read_note_lines(dir, args)
+    assert(not result.is_error)
+    arr := json.parse(result.text)
+    assert_eq(json.array_len(arr), 2)
+    first := json.array_get(arr, 0)
+    assert_eq(json.object_get_int(first, "line"), 2)
+    assert_eq(json.object_get_string(first, "text"), "two")
+    json.close_scope(scope)
+    assert(fs.remove(dir + "/note.md"))
+    assert(fs.remove_empty_dir(dir))
+
+test "read_note_lines matches MCPVault clamping":
+    dir := fs.make_temp_dir("notes-read-")!
+    fs.write(dir + "/note.md", "first\nsecond\nthird")!
+    scope := json.open_scope()
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    # start past EOF clamps down to the last line
+    json.object_set(args, "start", json.make_int(99))
+    json.object_set(args, "end", json.make_int(99))
+    past := json.parse(handle_read_note_lines(dir, args).text)
+    assert_eq(json.array_len(past), 1)
+    assert_eq(json.object_get_int(json.array_get(past, 0), "line"), 3)
+    # end below start clamps up to start, returning one line
+    json.object_set(args, "start", json.make_int(3))
+    json.object_set(args, "end", json.make_int(1))
+    inverted := json.parse(handle_read_note_lines(dir, args).text)
+    assert_eq(json.array_len(inverted), 1)
+    assert_eq(json.object_get_string(json.array_get(inverted, 0), "text"), "third")
+    # a trailing newline is a final empty line, exactly like JS split("\n")
+    fs.write(dir + "/note.md", "a\nb\n")!
+    json.object_set(args, "start", json.make_int(1))
+    json.object_set(args, "end", json.make_int(99))
+    trailing := json.parse(handle_read_note_lines(dir, args).text)
+    assert_eq(json.array_len(trailing), 3)
+    assert_eq(json.object_get_string(json.array_get(trailing, 2), "text"), "")
+    json.close_scope(scope)
+    assert(fs.remove(dir + "/note.md"))
+    assert(fs.remove_empty_dir(dir))
+
+test "read_note rejects non-note extensions and missing files":
+    dir := fs.make_temp_dir("notes-read-")!
+    scope := json.open_scope()
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("image.png"))
+    bad_ext := handle_read_note(dir, args)
+    assert(bad_ext.is_error)
+    json.object_set(args, "path", json.make_string("missing.md"))
+    missing := handle_read_note(dir, args)
+    assert(missing.is_error)
+    json.close_scope(scope)
+    assert(fs.remove_empty_dir(dir))

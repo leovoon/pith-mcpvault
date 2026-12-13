@@ -1,5 +1,200 @@
-import tools as tools
+# vault-level tools: directory listing and wiki-link resolution.
 
-# tool group: vault_tools
+import std.fs as fs
+import std.json as json
+import std.os.path as path
+import std.text as text
+import tools as tools
+import vault as vault
+
+# a directory listing split into its immediate children.
+pub struct Listing:
+    pub dirs: List[String]
+    pub files: List[String]
+
+# entries that are never part of the vault content.
+fn is_excluded_name(name: String) -> Bool:
+    if name.starts_with("."):
+        return true
+    return name == "node_modules"
+
+# list one directory, skipping hidden entries and node_modules.
+fn list_entries(dir_path: String) -> Listing!:
+    if not fs.is_dir(dir_path):
+        fail "not a directory: " + dir_path
+    read := fs.read_dir(dir_path)
+    if read.is_err:
+        fail read.err
+    mut dirs: List[String] := []
+    mut files: List[String] := []
+    for entry in read.ok:
+        if is_excluded_name(entry.name):
+            continue
+        if entry.is_dir:
+            dirs.push(entry.name)
+        else:
+            files.push(entry.name)
+    dirs = dirs.sort()
+    files = files.sort()
+    return Listing(dirs, files)
+
+fn string_array(items: List[String]) -> Int:
+    arr := json.make_array()
+    for item in items:
+        json.array_push(arr, json.make_string(item))
+    return arr
+
+fn listing_json(listing: Listing) -> String:
+    obj := json.make_object()
+    json.object_set(obj, "dirs", string_array(listing.dirs))
+    json.object_set(obj, "files", string_array(listing.files))
+    return json.encode(obj)
+
+fn links_json(matches: List[String]) -> String:
+    obj := json.make_object()
+    if matches.len() == 1:
+        json.object_set(obj, "path", json.make_string(matches[0]))
+    else:
+        json.object_set(obj, "alternatives", string_array(matches))
+    return json.encode(obj)
+
+# strip a note extension case-insensitively.
+fn strip_note_extension(name: String) -> String:
+    folded := text.fold(name)
+    for ext in vault.note_extensions():
+        if folded.ends_with(ext):
+            return name.substring(0, name.len() - ext.len())
+    return name
+
+# turn "[[folder/Note|alias]]" into "folder/note": brackets off, alias off,
+# extension off, whitespace trimmed, case folded.
+fn normalize_link_name(name: String) -> String:
+    mut n := name.trim()
+    if n.len() >= 4 and n.starts_with("[[") and n.ends_with("]]"):
+        n = n.substring(2, n.len() - 2)
+    elif n.len() >= 2 and n.starts_with("[") and n.ends_with("]"):
+        n = n.substring(1, n.len() - 1)
+    alias := n.index_of("|")
+    if alias >= 0:
+        n = n.substring(0, alias)
+    n = strip_note_extension(n.trim())
+    return text.fold(n)
+
+# notes matching a normalized link name. an exact vault-relative path match
+# outranks a basename match, and basenames only match when the name has no
+# folder component.
+fn match_notes(notes: List[String], name: String) -> List[String]:
+    target := normalize_link_name(name)
+    has_folder := target.index_of("/") >= 0
+    mut exact: List[String] := []
+    mut by_name: List[String] := []
+    for note in notes:
+        stem := strip_note_extension(note)
+        folded := text.fold(stem)
+        if folded == target:
+            exact.push(note)
+            continue
+        if not has_folder and text.fold(path.base(stem)) == target:
+            by_name.push(note)
+    if not exact.is_empty():
+        return exact.sort()
+    return by_name.sort()
+
+fn list_directory_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Vault-relative directory path; empty or omitted means the vault root.\"}},\"prettyPrint\":{{\"type\":\"boolean\",\"description\":\"Accepted for MCPVault compatibility; the result is always compact JSON.\"}}}}}}"
+
+fn wiki_link_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"name\":{{\"type\":\"string\",\"description\":\"Wiki link target: Note, Note.md, [[Note]], [[Note|alias]], or [[folder/Note]].\"}}}},\"required\":[\"name\"]}}"
+
+fn handle_list_directory(root: String, args: Int) -> tools.ToolResult:
+    if args < 0 or json.type_of(args) != "object":
+        return tools.fail_result("missing arguments")
+    rel := json.object_get_string_or(args, "path", "")
+    resolved := vault.resolve(root, rel)
+    if resolved.is_err:
+        return tools.fail_result(resolved.err.message)
+    listing := list_entries(resolved.ok)
+    if listing.is_err:
+        return tools.fail_result(listing.err)
+    return tools.text(listing_json(listing.ok))
+
+fn handle_wiki_link(root: String, args: Int) -> tools.ToolResult:
+    if args < 0 or json.type_of(args) != "object":
+        return tools.fail_result("missing arguments")
+    name := json.object_get_string_or(args, "name", "")
+    if name.trim() == "":
+        return tools.fail_result("missing required argument: name")
+    # validate the target lexically (no escapes, hidden paths or reserved dirs)
+    # even though matching only ever walks notes inside the vault.
+    resolved := vault.resolve(root, normalize_link_name(name))
+    if resolved.is_err:
+        return tools.fail_result(resolved.err.message)
+    matches := match_notes(vault.walk_notes(root), name)
+    if matches.is_empty():
+        return tools.fail_result("note not found: " + name)
+    return tools.text(links_json(matches))
+
+# the vault tool group: directory listing and wiki-link resolution.
 pub fn tools() -> List[tools.Tool]:
-    return []
+    return [
+        tools.Tool(
+            "list_directory",
+            "List one vault directory as compact JSON: {{\"dirs\": [...], \"files\": [...]}}. Hidden entries and node_modules are excluded; prettyPrint is accepted but ignored.",
+            list_directory_schema(),
+            handle_list_directory,
+        ),
+        tools.Tool(
+            "wiki_link",
+            "Resolve an Obsidian wiki link (Note, Note.md, [[Note]], [[Note|alias]], [[folder/Note]]) to a note path, or list alternatives when the name is ambiguous.",
+            wiki_link_schema(),
+            handle_wiki_link,
+        ),
+    ]
+
+test "tool schemas are valid json":
+    for schema in [list_directory_schema(), wiki_link_schema()]:
+        parsed := json.parse(schema)
+        assert(parsed >= 0)
+        assert_eq(json.type_of(parsed), "object")
+
+test "wiki link names normalize":
+    assert_eq(normalize_link_name("Note"), "note")
+    assert_eq(normalize_link_name(" Note.md "), "note")
+    assert_eq(normalize_link_name("[[Note]]"), "note")
+    assert_eq(normalize_link_name("[[Note|alias]]"), "note")
+    assert_eq(normalize_link_name("[[Folder/Note.MD]]"), "folder/note")
+    assert_eq(normalize_link_name("[[Folder/Note.canvas]]"), "folder/note")
+
+test "wiki link match prefers an exact path over a basename":
+    notes := ["Note.md", "folder/Note.md", "other/note.markdown", "folder/Other.md"]
+    assert_eq(match_notes(notes, "Note").join(","), "Note.md")
+    assert_eq(match_notes(notes, "note").join(","), "Note.md")
+    assert_eq(match_notes(notes, "[[Note|alias]]").join(","), "Note.md")
+    assert_eq(match_notes(notes, "folder/Note").join(","), "folder/Note.md")
+    assert_eq(match_notes(notes, "Other").join(","), "folder/Other.md")
+
+test "wiki link match returns every alternative":
+    notes := ["b/Dup.md", "a/Dup.md", "a/Other.md"]
+    assert_eq(match_notes(notes, "Dup").join(","), "a/Dup.md,b/Dup.md")
+    assert_eq(match_notes(notes, "missing").len(), 0)
+
+test "list directory skips hidden entries and node_modules":
+    dir := fs.make_temp_dir("pith-vault-tools-")!
+    defer fs.remove_all(dir)
+    assert(fs.make_dirs(dir + "/sub"))
+    assert(fs.make_dirs(dir + "/node_modules"))
+    assert(fs.write(dir + "/a.md", "a")!)
+    assert(fs.write(dir + "/.hidden.md", "h")!)
+    assert(fs.write(dir + "/node_modules/x.md", "x")!)
+    listing := list_entries(dir)!
+    assert_eq(listing.dirs.join(","), "sub")
+    assert_eq(listing.files.join(","), "a.md")
+
+test "wiki link resolves through real vault files":
+    dir := fs.make_temp_dir("pith-vault-tools-")!
+    defer fs.remove_all(dir)
+    assert(fs.make_dirs(dir + "/folder"))
+    assert(fs.write(dir + "/Note.md", "")!)
+    assert(fs.write(dir + "/folder/Note.md", "")!)
+    assert_eq(match_notes(vault.walk_notes(dir), "note").join(","), "Note.md")
+    assert_eq(match_notes(vault.walk_notes(dir), "[[folder/note]]").join(","), "folder/Note.md")

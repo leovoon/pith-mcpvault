@@ -1,5 +1,763 @@
-import tools as tools
+# frontmatter and tag tools.
+#
+# the YAML here is deliberately small: top-level `key: scalar`, inline lists,
+# block lists and nested maps kept as raw text. frontmatter.pith owns the
+# line-preserving edits; this module turns the block into JSON and back.
 
-# tool group: frontmatter_tools
+import std.json as json
+import std.fs as fs
+import std.strings as strings
+import frontmatter as frontmatter
+import tools as tools
+import vault as vault
+
+# ---------------------------------------------------------------
+# small YAML reading helpers
+# ---------------------------------------------------------------
+
+# the frontmatter lines between the fences, with their original indentation.
+fn fm_lines(raw: String) -> List[String]:
+    lines := raw.split("\n")
+    mut out: List[String] := []
+    for line, i in lines:
+        if i == 0:
+            continue
+        trimmed := line.trim()
+        if trimmed == "---" or trimmed == "...":
+            break
+        out.push(line)
+    return out
+
+fn indent_width(line: String) -> Int:
+    mut n := 0
+    while n < line.len() and (line[n] == " " or line[n] == "\t"):
+        n += 1
+    return n
+
+# the first colon outside a quoted key.
+fn key_colon(line: String) -> Int:
+    mut quote := ""
+    for i in 0..line.len():
+        c := line[i]
+        if quote == "":
+            if c == "\"" or c == "'":
+                quote = c
+            elif c == ":":
+                return i
+        elif c == quote:
+            quote = ""
+    return -1
+
+# drop a trailing `# comment`, keeping hashes inside quotes.
+fn strip_yaml_comment(value: String) -> String:
+    mut quote := ""
+    for i in 0..value.len():
+        c := value[i]
+        if quote == "":
+            if c == "\"" or c == "'":
+                quote = c
+            elif c == "#" and (i == 0 or strings.is_space(value[i - 1])):
+                return value.substring(0, i)
+        elif c == quote:
+            quote = ""
+    return value
+
+fn unquote_scalar(value: String) -> String:
+    v := value.trim()
+    if v.len() < 2:
+        return v
+    if v.starts_with("\"") and v.ends_with("\""):
+        parsed := json.parse(v)
+        if parsed >= 0 and json.type_of(parsed) == "string":
+            return json.get_string(parsed)
+        return v.substring(1, v.len() - 1)
+    if v.starts_with("'") and v.ends_with("'"):
+        return v.substring(1, v.len() - 1).replace("''", "'")
+    return v
+
+fn is_digits(value: String) -> Bool:
+    if value.len() == 0:
+        return false
+    for i in 0..value.len():
+        if not strings.is_digit(value[i]):
+            return false
+    return true
+
+fn looks_like_int(value: String) -> Bool:
+    mut body := value
+    if body.starts_with("-") or body.starts_with("+"):
+        body = body.substring(1, body.len())
+    # leave very long numbers as strings so parse_int cannot overflow.
+    return is_digits(body) and body.len() <= 18
+
+fn looks_like_float(value: String) -> Bool:
+    if not (value.contains(".") or value.contains("e") or value.contains("E")):
+        return false
+    mut digits := 0
+    for i in 0..value.len():
+        c := value[i]
+        if strings.is_digit(c):
+            digits += 1
+        elif c == "." or c == "e" or c == "E" or c == "+" or c == "-":
+            continue
+        else:
+            return false
+    return digits > 0
+
+# split on a one-character separator, ignoring separators inside quotes or
+# brackets. used for inline lists such as [a, [b, c]].
+fn split_top_level(text: String, sep: String) -> List[String]:
+    mut out: List[String] := []
+    mut start := 0
+    mut depth := 0
+    mut quote := ""
+    for i in 0..text.len():
+        c := text[i]
+        if quote != "":
+            if c == quote:
+                quote = ""
+            continue
+        if c == "\"" or c == "'":
+            quote = c
+        elif c == "[" or c == chr(123) or c == "(":
+            depth += 1
+        elif c == "]" or c == chr(125) or c == ")":
+            if depth > 0:
+                depth -= 1
+        elif depth == 0 and c == sep:
+            out.push(text.substring(start, i))
+            start = i + 1
+    out.push(text.substring(start, text.len()))
+    return out
+
+fn parse_inline_list(value: String) -> Int:
+    arr := json.make_array()
+    inner := value.substring(1, value.len() - 1)
+    for part in split_top_level(inner, ","):
+        if part.trim() != "":
+            json.array_push(arr, parse_scalar(part))
+    return arr
+
+# one YAML scalar as a JSON node: string, int, float, bool, null or inline list.
+fn parse_scalar(text: String) -> Int:
+    v := strip_yaml_comment(text).trim()
+    if v.len() >= 2:
+        if (v.starts_with("\"") and v.ends_with("\"")) or (v.starts_with("'") and v.ends_with("'")):
+            return json.make_string(unquote_scalar(v))
+    if v == "" or v == "null" or v == "~":
+        return json.make_null()
+    if v == "true":
+        return json.make_bool(true)
+    if v == "false":
+        return json.make_bool(false)
+    if v.starts_with("[") and v.ends_with("]"):
+        return parse_inline_list(v)
+    if looks_like_int(v):
+        parsed := parse_int(v)
+        if not parsed.is_err:
+            return json.make_int(parsed.ok)
+    if looks_like_float(v):
+        parsed := parse_float(v)
+        if not parsed.is_err:
+            return json.make_float(parsed.ok)
+    return json.make_string(v)
+
+# parse a frontmatter block (fences included) into a JSON object of
+# top-level keys. nested maps become their raw text; block lists become
+# arrays; a missing block is {}.
+fn parse_frontmatter(raw: String) -> Int:
+    obj := json.make_object()
+    lines := fm_lines(raw)
+    mut i := 0
+    while i < lines.len():
+        line := lines[i]
+        trimmed := line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            i += 1
+            continue
+        if indent_width(line) > 0:
+            i += 1
+            continue
+        colon := key_colon(line)
+        if colon < 0:
+            i += 1
+            continue
+        key := unquote_scalar(line.substring(0, colon))
+        rest := strip_yaml_comment(line.substring(colon + 1, line.len())).trim()
+        if rest != "":
+            json.object_set(obj, key, parse_scalar(rest))
+            i += 1
+            continue
+        # empty value: the following indented lines are a block list or a
+        # nested map. a zero-indented "- item" list also belongs to the key.
+        mut j := i + 1
+        mut nested: List[String] := []
+        while j < lines.len():
+            nline := lines[j]
+            ntrimmed := nline.trim()
+            if ntrimmed == "" or ntrimmed.starts_with("#"):
+                j += 1
+                continue
+            if indent_width(nline) == 0 and not ntrimmed.starts_with("-"):
+                break
+            nested.push(nline)
+            j += 1
+        if nested.is_empty():
+            json.object_set(obj, key, json.make_null())
+        elif nested[0].trim().starts_with("-"):
+            arr := json.make_array()
+            for item in nested:
+                it := item.trim()
+                if it.starts_with("- "):
+                    json.array_push(arr, parse_scalar(it.substring(2, it.len())))
+                elif it == "-":
+                    json.array_push(arr, json.make_null())
+            json.object_set(obj, key, arr)
+        else:
+            json.object_set(obj, key, json.make_string(nested.join("\n")))
+        i = j
+    return obj
+
+# ---------------------------------------------------------------
+# small YAML writing helpers
+# ---------------------------------------------------------------
+
+fn needs_quotes(value: String) -> Bool:
+    if value == "" or value != value.trim():
+        return true
+    if value.contains(":") or value.contains("#") or value.contains("\n"):
+        return true
+    if value.contains("\t") or value.contains("\"") or value.contains("\\"):
+        return true
+    if value == "true" or value == "false" or value == "null" or value == "~":
+        return true
+    if looks_like_int(value) or looks_like_float(value):
+        return true
+    first := value[0]
+    punctuation := "[]" + chr(123) + chr(125) + "&*!|>'\"%@`"
+    return punctuation.contains(first) or first == "," or first == "-" or first == "?" or first == " "
+
+fn yaml_quote(value: String) -> String:
+    if not needs_quotes(value):
+        return value
+    return json.encode(json.make_string(value))
+
+fn yaml_scalar(handle: Int) -> String:
+    kind := json.type_of(handle)
+    if kind == "string":
+        return yaml_quote(json.get_string(handle))
+    if kind == "int":
+        return "{json.get_int(handle)}"
+    if kind == "float":
+        return "{json.get_float(handle)}"
+    if kind == "bool":
+        if json.get_bool(handle):
+            return "true"
+        return "false"
+    if kind == "null":
+        return "null"
+    if kind == "array":
+        mut parts: List[String] := []
+        for i in 0..json.array_len(handle):
+            parts.push(yaml_scalar(json.array_get(handle, i)))
+        return "[" + parts.join(", ") + "]"
+    return json.encode(handle)
+
+fn yaml_object_lines(handle: Int, indent: String) -> List[String]:
+    mut out: List[String] := []
+    for key in json.object_keys(handle):
+        value := json.object_get(handle, key)
+        if json.type_of(value) == "object":
+            out.push(indent + yaml_quote(key) + ":")
+            out.extend(yaml_object_lines(value, indent + "  "))
+        else:
+            out.push(indent + yaml_quote(key) + ": " + yaml_scalar(value))
+    return out
+
+# a complete frontmatter block for an object, or "" for an empty object.
+fn serialize_frontmatter(handle: Int) -> String:
+    lines := yaml_object_lines(handle, "")
+    if lines.is_empty():
+        return ""
+    return "---\n" + lines.join("\n") + "\n---\n"
+
+# ---------------------------------------------------------------
+# tag scanning
+# ---------------------------------------------------------------
+
+fn is_tag_char(c: String) -> Bool:
+    if strings.is_alnum(c):
+        return true
+    return c == "_" or c == "-" or c == "/"
+
+# a '#' starts a tag at the start of a line or after whitespace/punctuation,
+# but not after another '#' (markdown headings) or a backslash escape.
+fn is_tag_boundary(c: String) -> Bool:
+    if strings.is_space(c):
+        return true
+    if c == "#" or c == "\\":
+        return false
+    punctuation := ".,;:!?()[]" + chr(123) + chr(125) + "<>\"'`|&=+*"
+    return punctuation.contains(c)
+
+# every inline #tag in text, skipping fenced code blocks.
+fn scan_tags(text: String) -> List[String]:
+    mut out: List[String] := []
+    mut in_fence := false
+    mut fence_marker := ""
+    for line in text.split("\n"):
+        trimmed := line.trim()
+        if trimmed.starts_with("```") or trimmed.starts_with("~~~"):
+            marker := trimmed.substring(0, 3)
+            if not in_fence:
+                in_fence = true
+                fence_marker = marker
+            elif marker == fence_marker and trimmed.substring(3, trimmed.len()).trim() == "":
+                in_fence = false
+                fence_marker = ""
+            continue
+        if in_fence:
+            continue
+        mut i := 0
+        while i < line.len():
+            c := line[i]
+            if c == "#" and (i == 0 or is_tag_boundary(line[i - 1])):
+                mut j := i + 1
+                while j < line.len() and is_tag_char(line[j]):
+                    j += 1
+                if j > i + 1:
+                    out.push(line.substring(i + 1, j))
+                i = j
+            else:
+                i += 1
+    return out
+
+fn normalize_tag(tag: String) -> String:
+    mut v := tag.trim()
+    while v.starts_with("#"):
+        v = v.substring(1, v.len())
+    return v.trim()
+
+# trim, drop empties and remove duplicates while keeping first-seen order.
+fn dedupe_tags(items: List[String]) -> List[String]:
+    mut seen: Map[String, Bool] := {}
+    mut out: List[String] := []
+    for item in items:
+        tag := normalize_tag(item)
+        if tag == "":
+            continue
+        if seen.get_default(tag, false):
+            continue
+        seen.insert(tag, true)
+        out.push(tag)
+    return out
+
+fn same_tags(left: List[String], right: List[String]) -> Bool:
+    if left.len() != right.len():
+        return false
+    for item, i in left:
+        if item != right[i]:
+            return false
+    return true
+
+# tags from the frontmatter `tags` list (or the singular `tag` key).
+fn frontmatter_tags(raw: String) -> List[String]:
+    mut items := frontmatter.list_field(raw, "tags")
+    if items.is_empty():
+        items = frontmatter.list_field(raw, "tag")
+    mut expanded: List[String] := []
+    for item in items:
+        for part in item.split(","):
+            expanded.push(part)
+    return dedupe_tags(expanded)
+
+fn split_tags(s: frontmatter.Split) -> List[String]:
+    mut items := frontmatter_tags(s.raw)
+    items.extend(scan_tags(s.body))
+    return dedupe_tags(items)
+
+fn collect_tags(text: String) -> List[String]:
+    return split_tags(frontmatter.split(text))
+
+# true when `key:` appears at column zero in the block.
+fn has_top_level_field(raw: String, key: String) -> Bool:
+    for line in raw.split("\n"):
+        trimmed := strings.trim_left(line)
+        if line.len() == trimmed.len() and trimmed.starts_with(key + ":"):
+            return true
+    return false
+
+# replace the top-level tags entry (and its block-list continuation lines)
+# with one inline list, leaving every other line alone.
+fn set_tags_field(raw: String, tags: List[String]) -> String:
+    value := "[" + tags.join(", ") + "]"
+    if not has_top_level_field(raw, "tags"):
+        if tags.is_empty():
+            return raw
+        return frontmatter.set_field(raw, "tags", value)
+    lines := raw.split("\n")
+    mut out: List[String] := []
+    mut replacing := false
+    mut done := false
+    for line in lines:
+        trimmed := strings.trim_left(line)
+        if line.len() == trimmed.len() and trimmed.starts_with("tags:"):
+            if not done:
+                out.push("tags: " + value)
+                done = true
+            replacing = true
+            continue
+        if replacing:
+            if line.starts_with(" ") or line.starts_with("\t"):
+                continue
+            replacing = false
+        out.push(line)
+    mut result := out.join("\n")
+    # split() drops trailing empty lines, so restore the original tail.
+    mut idx := raw.len()
+    while idx > 0 and raw[idx - 1] == "\n":
+        result = result + "\n"
+        idx -= 1
+    return result
+
+# ---------------------------------------------------------------
+# shared argument and file helpers
+# ---------------------------------------------------------------
+
+fn path_argument(args: Int) -> String!String:
+    if args < 0 or json.type_of(args) != "object":
+        fail "missing arguments"
+    if not json.object_has(args, "path"):
+        fail "missing required argument: path"
+    node := json.object_get(args, "path")
+    if json.type_of(node) != "string":
+        fail "path must be a string"
+    return json.get_string(node)
+
+fn string_array(value: Int) -> List[String]:
+    mut out: List[String] := []
+    if value < 0 or json.type_of(value) != "array":
+        return out
+    for i in 0..json.array_len(value):
+        node := json.array_get(value, i)
+        if json.type_of(node) == "string":
+            out.push(json.get_string(node))
+    return out
+
+# ---------------------------------------------------------------
+# tools
+# ---------------------------------------------------------------
+
+fn handle_get_frontmatter(root: String, args: Int) -> tools.ToolResult:
+    rel_result := path_argument(args)
+    if rel_result.is_err:
+        return tools.fail_result(rel_result.err)
+    rel := rel_result.ok
+    resolved := vault.resolve(root, rel)
+    if resolved.is_err:
+        return tools.fail_result(resolved.err.message)
+    read := fs.read(resolved.ok)
+    if read.is_err:
+        return tools.fail_result("failed to read note: " + rel + ": " + read.err)
+    s := frontmatter.split(read.ok)
+    if not s.has:
+        return tools.text(json.encode(json.make_object()))
+    return tools.text(json.encode(parse_frontmatter(s.raw)))
+
+fn handle_update_frontmatter(root: String, args: Int) -> tools.ToolResult:
+    rel_result := path_argument(args)
+    if rel_result.is_err:
+        return tools.fail_result(rel_result.err)
+    rel := rel_result.ok
+    if not json.object_has(args, "frontmatter"):
+        return tools.fail_result("missing required argument: frontmatter")
+    fields := json.object_get(args, "frontmatter")
+    if json.type_of(fields) != "object":
+        return tools.fail_result("frontmatter must be an object")
+    merge := json.object_get_bool_or(args, "merge", true)
+    resolved := vault.resolve(root, rel)
+    if resolved.is_err:
+        return tools.fail_result(resolved.err.message)
+    read := fs.read(resolved.ok)
+    if read.is_err:
+        return tools.fail_result("failed to read note: " + rel + ": " + read.err)
+    s := frontmatter.split(read.ok)
+    mut updated := ""
+    if merge:
+        updated = frontmatter.merge(s.raw, fields) + s.body
+    else:
+        updated = serialize_frontmatter(fields) + s.body
+    written := fs.write_atomic(resolved.ok, updated)
+    if written.is_err:
+        return tools.fail_result("failed to write note: " + rel + ": " + written.err)
+    return tools.text("Successfully updated frontmatter for: " + rel)
+
+fn handle_manage_tags(root: String, args: Int) -> tools.ToolResult:
+    rel_result := path_argument(args)
+    if rel_result.is_err:
+        return tools.fail_result(rel_result.err)
+    rel := rel_result.ok
+    operation := json.object_get_string(args, "operation")
+    if operation != "list" and operation != "add" and operation != "remove":
+        return tools.fail_result("invalid operation: " + operation)
+    requested := dedupe_tags(string_array(json.object_get_array(args, "tags")))
+    if (operation == "add" or operation == "remove") and requested.is_empty():
+        return tools.fail_result("tags are required for operation: " + operation)
+    resolved := vault.resolve(root, rel)
+    if resolved.is_err:
+        return tools.fail_result(resolved.err.message)
+    read := fs.read(resolved.ok)
+    if read.is_err:
+        return tools.fail_result("failed to read note: " + rel + ": " + read.err)
+    text := read.ok
+    s := frontmatter.split(text)
+    fm_tags := frontmatter_tags(s.raw)
+    inline_tags := dedupe_tags(scan_tags(s.body))
+    mut new_fm := fm_tags.copy()
+    mut message := ""
+    if operation == "add":
+        mut added := 0
+        for tag in requested:
+            if not new_fm.contains(tag) and not inline_tags.contains(tag):
+                new_fm.push(tag)
+                added += 1
+        message = "Added {added} tag(s)"
+    elif operation == "remove":
+        mut kept: List[String] := []
+        mut removed := 0
+        for tag in new_fm:
+            if requested.contains(tag):
+                removed += 1
+            else:
+                kept.push(tag)
+        new_fm = kept
+        message = "Removed {removed} tag(s)"
+    if operation != "list" and not same_tags(new_fm, fm_tags):
+        updated := set_tags_field(s.raw, new_fm) + s.body
+        written := fs.write_atomic(resolved.ok, updated)
+        if written.is_err:
+            return tools.fail_result("failed to write note: " + rel + ": " + written.err)
+    mut all := new_fm.copy()
+    all.extend(inline_tags)
+    final_tags := dedupe_tags(all)
+    if operation == "list":
+        message = "Found {final_tags.len()} tag(s)"
+    result := json.make_object()
+    json.object_set(result, "path", json.make_string(rel))
+    json.object_set(result, "operation", json.make_string(operation))
+    tags_node := json.make_array()
+    for tag in final_tags:
+        json.array_push(tags_node, json.make_string(tag))
+    json.object_set(result, "tags", tags_node)
+    json.object_set(result, "success", json.make_bool(true))
+    json.object_set(result, "message", json.make_string(message))
+    return tools.text(json.encode(result))
+
+fn tag_counts(root: String) -> Map[String, Int]:
+    mut counts: Map[String, Int] := {}
+    for rel in vault.walk_notes(root):
+        resolved := vault.resolve(root, rel)
+        if resolved.is_err:
+            continue
+        read := fs.read(resolved.ok)
+        if read.is_err:
+            continue
+        for tag in collect_tags(read.ok):
+            counts.insert(tag, counts.get_default(tag, 0) + 1)
+    return counts
+
+fn map_keys(counts: Map[String, Int]) -> List[String]:
+    mut keys: List[String] := []
+    for key, value in counts:
+        keys.push(key)
+    return keys
+
+# count descending, then tag name ascending.
+fn sort_tag_keys(keys: List[String], counts: Map[String, Int]) -> List[String]:
+    mut out := keys.copy()
+    mut i := 1
+    while i < out.len():
+        mut j := i
+        while j > 0:
+            cur := out[j]
+            prev := out[j - 1]
+            cc := counts.get_default(cur, 0)
+            pc := counts.get_default(prev, 0)
+            if pc > cc:
+                break
+            if pc == cc and prev <= cur:
+                break
+            out[j] = prev
+            out[j - 1] = cur
+            j -= 1
+        i += 1
+    return out
+
+fn handle_list_all_tags(root: String, args: Int) -> tools.ToolResult:
+    if args < 0 or json.type_of(args) != "object":
+        return tools.fail_result("missing arguments")
+    min_count := json.object_get_int_or(args, "minCount", 0)
+    limit := json.object_get_int_or(args, "limit", -1)
+    counts := tag_counts(root)
+    keys := sort_tag_keys(map_keys(counts), counts)
+    arr := json.make_array()
+    mut emitted := 0
+    for key in keys:
+        count := counts.get_default(key, 0)
+        if count < min_count:
+            continue
+        if limit >= 0 and emitted >= limit:
+            break
+        item := json.make_object()
+        json.object_set(item, "tag", json.make_string(key))
+        json.object_set(item, "count", json.make_int(count))
+        json.array_push(arr, item)
+        emitted += 1
+    return tools.text(json.encode(arr))
+
+# ---------------------------------------------------------------
+# schemas
+# ---------------------------------------------------------------
+
+fn get_frontmatter_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}}}},\"required\":[\"path\"]}}"
+
+fn update_frontmatter_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"frontmatter\":{{\"type\":\"object\"}},\"merge\":{{\"type\":\"boolean\"}}}},\"required\":[\"path\",\"frontmatter\"]}}"
+
+fn manage_tags_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"operation\":{{\"type\":\"string\",\"enum\":[\"list\",\"add\",\"remove\"]}},\"tags\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"path\",\"operation\"]}}"
+
+fn list_all_tags_schema() -> String:
+    return "{{\"type\":\"object\",\"properties\":{{\"minCount\":{{\"type\":\"integer\"}},\"limit\":{{\"type\":\"integer\"}}}}}}"
+
+# the frontmatter and tag tools, in MCPVault's order.
 pub fn tools() -> List[tools.Tool]:
-    return []
+    return [
+        tools.Tool(
+            "get_frontmatter",
+            "Read a note's YAML frontmatter as a JSON object of top-level keys.",
+            get_frontmatter_schema(),
+            handle_get_frontmatter,
+        ),
+        tools.Tool(
+            "update_frontmatter",
+            "Update a note's frontmatter. Merges by default; merge=false replaces the block.",
+            update_frontmatter_schema(),
+            handle_update_frontmatter,
+        ),
+        tools.Tool(
+            "manage_tags",
+            "List, add or remove a note's frontmatter tags, including inline #hashtags in the result.",
+            manage_tags_schema(),
+            handle_manage_tags,
+        ),
+        tools.Tool(
+            "list_all_tags",
+            "List every tag in the vault with its note count, most used first.",
+            list_all_tags_schema(),
+            handle_list_all_tags,
+        ),
+    ]
+
+# ---------------------------------------------------------------
+# tests
+# ---------------------------------------------------------------
+
+test "tool schemas are valid json":
+    names: List[String] := []
+    for tool in tools():
+        names.push(tool.name)
+        assert(json.parse(tool.schema) >= 0)
+    assert_eq(names.join(","), "get_frontmatter,update_frontmatter,manage_tags,list_all_tags")
+
+test "parse frontmatter object handles scalars":
+    raw := "---\ntitle: Hello\ncount: 3\nratio: 1.5\ndraft: true\nempty:\nquoted: \"a: b\"\n---\n"
+    obj := parse_frontmatter(raw)
+    assert_eq(json.object_get_string(obj, "title"), "Hello")
+    assert_eq(json.object_get_int(obj, "count"), 3)
+    assert_eq(json.object_get_float(obj, "ratio"), 1.5)
+    assert(json.object_get_bool(obj, "draft"))
+    assert_eq(json.type_of(json.object_get(obj, "empty")), "null")
+    assert_eq(json.object_get_string(obj, "quoted"), "a: b")
+
+test "parse frontmatter object handles inline and block lists":
+    raw := "---\ntags: [one, two, 3]\nauthors:\n  - ada\n  - grace\n---\n"
+    obj := parse_frontmatter(raw)
+    tags := json.object_get_array(obj, "tags")
+    assert_eq(json.array_len(tags), 3)
+    assert_eq(json.get_string(json.array_get(tags, 0)), "one")
+    assert_eq(json.get_int(json.array_get(tags, 2)), 3)
+    authors := json.object_get_array(obj, "authors")
+    assert_eq(json.array_len(authors), 2)
+    assert_eq(json.get_string(json.array_get(authors, 1)), "grace")
+
+test "parse frontmatter object keeps nested maps as text":
+    raw := "---\nmeta:\n  author: ada\n  year: 2024\ntitle: x\n---\n"
+    obj := parse_frontmatter(raw)
+    assert_eq(json.object_get_string(obj, "meta"), "  author: ada\n  year: 2024")
+    assert_eq(json.object_get_string(obj, "title"), "x")
+
+test "parse frontmatter object is empty without a block":
+    assert_eq(json.object_member_count(parse_frontmatter("")), 0)
+    assert_eq(json.object_member_count(parse_frontmatter("---\n---\n")), 0)
+
+test "scan_tags finds inline tags and skips code fences":
+    text := "#alpha hello #beta (#gamma) foo#bar ##Heading\n```\n#notatag\n```\n#project/todo-1\n"
+    assert_eq(scan_tags(text).join(","), "alpha,beta,gamma,project/todo-1")
+    fenced := "```python\n#notatag\n```\n#yes\n"
+    assert_eq(scan_tags(fenced).join(","), "yes")
+
+test "scan_tags respects tag boundaries":
+    assert_eq(scan_tags("x#no \\#no #yes").join(","), "yes")
+
+test "tag lists dedupe and normalize":
+    assert_eq(dedupe_tags(["#a", "a", " b ", ""]).join(","), "a,b")
+
+test "frontmatter and update tools round trip":
+    dir := fs.make_temp_dir("fm_tools")!
+    note := dir + "/note.md"
+    fs.write(note, "---\ntitle: A\nstatus: draft\n---\nbody\n")!
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    got := handle_get_frontmatter(dir, args)
+    assert(not got.is_error)
+    assert(got.text.contains("\"title\""))
+    fields := json.parse("{{\"status\":\"done\"}}")
+    json.object_set(args, "frontmatter", fields)
+    updated := handle_update_frontmatter(dir, args)
+    assert(not updated.is_error)
+    assert_eq(fs.read(note)!, "---\ntitle: A\nstatus: done\n---\nbody\n")
+    fs.remove_tree(dir)
+
+test "manage_tags adds without duplicating inline tags":
+    dir := fs.make_temp_dir("tag_tools")!
+    note := dir + "/note.md"
+    fs.write(note, "---\ntags: [alpha]\n---\nbody #beta\n")!
+    args := json.make_object()
+    json.object_set(args, "path", json.make_string("note.md"))
+    json.object_set(args, "operation", json.make_string("add"))
+    arr := json.make_array()
+    json.array_push(arr, json.make_string("alpha"))
+    json.array_push(arr, json.make_string("beta"))
+    json.array_push(arr, json.make_string("gamma"))
+    json.object_set(args, "tags", arr)
+    result := handle_manage_tags(dir, args)
+    assert(not result.is_error)
+    assert(result.text.contains("\"success\":true"))
+    assert_eq(fs.read(note)!, "---\ntags: [alpha, gamma]\n---\nbody #beta\n")
+    fs.remove_tree(dir)
+
+test "list_all_tags counts notes and sorts by count":
+    dir := fs.make_temp_dir("tag_counts")!
+    fs.write(dir + "/a.md", "---\ntags: [x, y]\n---\n#z\n")!
+    fs.write(dir + "/b.md", "---\ntags: [x]\n---\n#x\n")!
+    args := json.make_object()
+    result := handle_list_all_tags(dir, args)
+    assert(not result.is_error)
+    arr := json.parse(result.text)
+    assert_eq(json.array_len(arr), 3)
+    first := json.array_get(arr, 0)
+    assert_eq(json.object_get_string(first, "tag"), "x")
+    assert_eq(json.object_get_int(first, "count"), 2)
+    fs.remove_tree(dir)

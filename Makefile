@@ -9,7 +9,7 @@ check:
 # `pith package test` cannot link a root that imports package modules, so
 # every module is tested on its own.
 test:
-	@set -e; for m in $(MODULES); do echo "== $$m"; $(PITH) test $$m; done
+	@set -e; for m in $(MODULES); do if grep -q '^test "' $$m; then echo "== $$m"; $(PITH) test $$m; fi; done
 
 fmt:
 	$(PITH) fmt lib.pith main.pith $(MODULES)
