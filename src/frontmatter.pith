@@ -1,0 +1,175 @@
+# frontmatter splitting and line-preserving edits.
+#
+# a frontmatter block is the leading "---" fence, the lines between it and
+# the next fence, and the fence itself. edits replace only the lines they
+# touch, so every unchanged yaml line keeps its original text.
+
+import std.json as json
+import std.strings as strings
+
+pub struct Split:
+    pub has: Bool
+    pub raw: String
+    pub body: String
+
+# split text into its frontmatter block (fences included) and the body.
+pub fn split(text: String) -> Split:
+    lines := text.split("\n")
+    if lines.is_empty():
+        return Split(false, "", text)
+    if lines[0].trim() != "---":
+        return Split(false, "", text)
+    mut close := -1
+    for line, i in lines:
+        if i > 0 and (line.trim() == "---" or line.trim() == "..."):
+            close = i
+            break
+    if close < 0:
+        return Split(false, "", text)
+    mut offset := 0
+    for line, i in lines:
+        if i <= close:
+            offset += line.len() + 1
+    if offset > text.len():
+        offset = text.len()
+    return Split(true, text.substring(0, offset), text.substring(offset, text.len()))
+
+# the lines of a frontmatter block, fences excluded.
+fn block_lines(raw: String) -> List[String]:
+    lines := raw.split("\n")
+    mut out: List[String] := []
+    for line, i in lines:
+        if i == 0:
+            continue
+        if line.trim() == "---" or line.trim() == "...":
+            continue
+        out.push(line)
+    return out
+
+fn unquote(value: String) -> String:
+    v := value.trim()
+    if v.len() >= 2:
+        if (v.starts_with("\"") and v.ends_with("\"")) or (v.starts_with("'") and v.ends_with("'")):
+            return v.substring(1, v.len() - 1)
+    return v
+
+# the value of a top-level key as text, or "" when the key is absent.
+pub fn field(raw: String, key: String) -> String:
+    prefix := key + ":"
+    for line in block_lines(raw):
+        trimmed := strings.trim_left(line)
+        if trimmed.starts_with(prefix):
+            return unquote(trimmed.substring(prefix.len(), trimmed.len()))
+    return ""
+
+# the value of a key as a list: inline [a, b] or a block of "- a" lines.
+pub fn list_field(raw: String, key: String) -> List[String]:
+    mut out: List[String] := []
+    value := field(raw, key)
+    if value.starts_with("["):
+        inner := strings.trim_suffix(strings.trim_prefix(value, "["), "]")
+        for part in inner.split(","):
+            item := unquote(part)
+            if item != "":
+                out.push(item)
+        return out
+    if value != "":
+        out.push(value)
+        return out
+    mut in_block := false
+    for line in block_lines(raw):
+        trimmed := strings.trim_left(line)
+        if trimmed.starts_with(key + ":"):
+            in_block = true
+            continue
+        if in_block:
+            if trimmed.starts_with("- "):
+                out.push(unquote(trimmed.substring(2, trimmed.len())))
+            elif line.len() > 0 and not line.starts_with(" ") and not line.starts_with("\t"):
+                in_block = false
+    return out
+
+# true when the key appears in the block.
+pub fn has_field(raw: String, key: String) -> Bool:
+    prefix := key + ":"
+    for line in block_lines(raw):
+        if strings.trim_left(line).starts_with(prefix):
+            return true
+    return false
+
+# replace the key's line, or insert it before the closing fence.
+pub fn set_field(raw: String, key: String, value: String) -> String:
+    mut s := split(raw)
+    if not s.has:
+        if value == "":
+            return raw
+        return "---\n" + key + ": " + value + "\n---\n" + raw
+    lines := s.raw.split("\n")
+    mut out: List[String] := []
+    mut replaced := false
+    for line, i in lines:
+        if i > 0 and (line.trim() == "---" or line.trim() == "..."):
+            if not replaced and value != "":
+                out.push(key + ": " + value)
+                replaced = true
+            out.push(line)
+            continue
+        if not replaced and strings.trim_left(line).starts_with(key + ":"):
+            if value != "":
+                out.push(key + ": " + value)
+            replaced = true
+            continue
+        out.push(line)
+    mut result := out.join("\n")
+    # split() drops trailing empty lines, so restore the original tail.
+    mut idx := raw.len()
+    while idx > 0 and raw[idx - 1] == "\n":
+        result = result + "\n"
+        idx -= 1
+    return result
+
+fn yaml_value(handle: Int) -> String:
+    kind := json.type_of(handle)
+    if kind == "string":
+        return json.get_string(handle)
+    if kind == "int":
+        return "{json.get_int(handle)}"
+    if kind == "bool":
+        if json.get_bool(handle):
+            return "true"
+        return "false"
+    if kind == "null":
+        return ""
+    if kind == "array":
+        mut parts: List[String] := []
+        for i in 0..json.array_len(handle):
+            parts.push(yaml_value(json.array_get(handle, i)))
+        return "[" + parts.join(", ") + "]"
+    return json.encode(handle)
+
+# merge every key of a json object into the frontmatter, one line edit per
+# key so untouched lines keep their formatting.
+pub fn merge(raw: String, fields: Int) -> String:
+    if fields < 0:
+        return raw
+    mut out := raw
+    for key in json.object_keys(fields):
+        out = set_field(out, key, yaml_value(json.object_get(fields, key)))
+    return out
+
+test "split keeps the body and the raw block":
+    text := "---\ntitle: A\ntags: [x, y]\n---\nbody\n"
+    s := split(text)
+    assert(s.has)
+    assert_eq(s.body, "body\n")
+    assert_eq(field(s.raw, "title"), "A")
+    assert_eq(list_field(s.raw, "tags").join(","), "x,y")
+
+test "set_field only touches its line":
+    raw := "---\ntitle: A\nstatus: draft\n---\n"
+    updated := set_field(raw, "status", "done")
+    assert_eq(updated, "---\ntitle: A\nstatus: done\n---\n")
+
+test "set_field creates a block when absent":
+    updated := set_field("body", "title", "A")
+    assert_eq(updated, "---\ntitle: A\n---\nbody")

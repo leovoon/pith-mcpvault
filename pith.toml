@@ -1,0 +1,9 @@
+[package]
+name = "pith-mcpvault"
+version = "0.1.0"
+description = "an MCP server for an Obsidian vault, written in Pith"
+root = "lib.pith"
+license = "MIT"
+
+[dependencies]
+# helper = { path = "../helper" }

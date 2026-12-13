@@ -1,0 +1,71 @@
+# the JSON-RPC 2.0 envelope for MCP.
+#
+# MCP messages are newline-delimited JSON-RPC on the stdio transport. this
+# module parses one request and builds replies; the id stays a json node
+# handle so a string id comes back exactly as the client sent it.
+
+import std.json as json
+
+pub PARSE_ERROR := -32700
+pub INVALID_REQUEST := -32600
+pub METHOD_NOT_FOUND := -32601
+pub INVALID_PARAMS := -32602
+pub INTERNAL_ERROR := -32603
+
+pub struct ProtocolError:
+    pub message: String
+
+pub struct Message:
+    pub id: Int
+    pub has_id: Bool
+    pub method: String
+    pub params: Int
+
+# parse one line into a request. params is -1 when absent.
+pub fn parse_message(text: String) -> Message!ProtocolError:
+    root := json.parse(text)
+    if root < 0:
+        fail ProtocolError("invalid json")
+    if json.type_of(root) != "object":
+        fail ProtocolError("message must be a json object")
+    has_id := json.object_has(root, "id")
+    mut id := -1
+    if has_id:
+        id = json.object_get(root, "id")
+    mut method := ""
+    if json.object_has(root, "method"):
+        method = json.object_get_string(root, "method")
+    mut params := -1
+    if json.object_has(root, "params"):
+        params = json.object_get(root, "params")
+    return Message(id, has_id, method, params)
+
+# a successful reply that echoes the request id node.
+pub fn ok(id: Int, result: Int) -> String:
+    obj := json.make_object()
+    json.object_set(obj, "jsonrpc", json.make_string("2.0"))
+    json.object_set(obj, "id", id)
+    json.object_set(obj, "result", result)
+    return json.encode(obj)
+
+# an error reply that echoes the request id node.
+pub fn err(id: Int, code: Int, message: String) -> String:
+    err_obj := json.make_object()
+    json.object_set(err_obj, "code", json.make_int(code))
+    json.object_set(err_obj, "message", json.make_string(message))
+    obj := json.make_object()
+    json.object_set(obj, "jsonrpc", json.make_string("2.0"))
+    json.object_set(obj, "id", id)
+    json.object_set(obj, "error", err_obj)
+    return json.encode(obj)
+
+# an error reply for a request whose id could not be read.
+pub fn err_null(code: Int, message: String) -> String:
+    err_obj := json.make_object()
+    json.object_set(err_obj, "code", json.make_int(code))
+    json.object_set(err_obj, "message", json.make_string(message))
+    obj := json.make_object()
+    json.object_set(obj, "jsonrpc", json.make_string("2.0"))
+    json.object_set(obj, "id", json.make_null())
+    json.object_set(obj, "error", err_obj)
+    return json.encode(obj)

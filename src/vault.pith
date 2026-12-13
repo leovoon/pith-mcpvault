@@ -1,0 +1,129 @@
+# vault root handling: lexical path validation and note discovery.
+#
+# every tool receives the vault root and a vault-relative path. resolve()
+# normalizes the path and refuses anything that could leave the root, touch
+# a hidden entry, or reach the reserved dependency folders.
+
+import std.fs as fs
+import std.strings as strings
+
+# the extensions MCPVault treats as notes.
+pub fn note_extensions() -> List[String]:
+    return [".md", ".markdown", ".txt", ".base", ".canvas"]
+
+# the directory names that are never part of the vault content.
+pub fn reserved_names() -> List[String]:
+    return ["node_modules"]
+
+pub struct VaultError:
+    pub message: String
+
+# trim trailing separators but keep "/" for the filesystem root.
+pub fn clean_root(root: String) -> String:
+    mut r := root.trim()
+    while r.len() > 1 and r.ends_with("/"):
+        r = r.substring(0, r.len() - 1)
+    return r
+
+fn is_reserved_component(name: String) -> Bool:
+    if name.starts_with("."):
+        return true
+    for reserved in reserved_names():
+        if name == reserved:
+            return true
+    return false
+
+# true when path is a note by extension.
+pub fn is_note(path: String) -> Bool:
+    for ext in note_extensions():
+        if path.ends_with(ext):
+            return true
+    return false
+
+# turn a vault-relative path into an absolute one under root, or fail when
+# the path is absolute, escapes through "..", or names a hidden entry.
+pub fn resolve(root: String, rel: String) -> String!VaultError:
+    base := clean_root(root)
+    path := rel.trim()
+    if path == "" or path == ".":
+        return base
+    if path.starts_with("/"):
+        fail VaultError("path must be relative to the vault root: " + rel)
+    mut stack: List[String] := []
+    for part in path.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            if stack.is_empty():
+                fail VaultError("path traversal not allowed: " + rel)
+            stack.pop()
+            continue
+        if is_reserved_component(part):
+            fail VaultError("hidden or reserved path is not allowed: " + part)
+        stack.push(part)
+    mut joined := base
+    for part in stack:
+        joined = joined + "/" + part
+    return joined
+
+# the vault-relative form of an absolute path already known to be under root.
+pub fn relative(root: String, abs_path: String) -> String:
+    base := clean_root(root)
+    if abs_path == base:
+        return ""
+    if abs_path.starts_with(base + "/"):
+        return abs_path.substring(base.len() + 1, abs_path.len())
+    return abs_path
+
+# true when a relative path has a hidden or reserved component.
+pub fn is_hidden_path(rel: String) -> Bool:
+    for part in rel.split("/"):
+        if part == "" or part == ".":
+            continue
+        if is_reserved_component(part):
+            return true
+    return false
+
+# every note file under root, as vault-relative paths. hidden folders,
+# node_modules and unreadable entries are skipped.
+pub fn walk_notes(root: String) -> List[String]:
+    base := clean_root(root)
+    mut out: List[String] := []
+    entries := fs.walk(base) catch []
+    for entry in entries:
+        if entry.is_dir:
+            continue
+        rel := relative(base, entry.path)
+        if is_hidden_path(rel):
+            continue
+        if is_note(rel):
+            out.push(rel)
+    out.sort()
+    return out
+
+# every file under root, notes and attachments alike.
+pub fn walk_files(root: String) -> List[String]:
+    base := clean_root(root)
+    mut out: List[String] := []
+    entries := fs.walk(base) catch []
+    for entry in entries:
+        if entry.is_dir:
+            continue
+        rel := relative(base, entry.path)
+        if is_hidden_path(rel):
+            continue
+        out.push(rel)
+    out.sort()
+    return out
+
+test "resolve rejects escapes and hidden paths":
+    r := "/tmp/vault"
+    assert_eq(resolve(r, "notes/a.md").ok, "/tmp/vault/notes/a.md")
+    assert_eq(resolve(r, "notes/../a.md").ok, "/tmp/vault/a.md")
+    assert(resolve(r, "../a.md").is_err)
+    assert(resolve(r, "/etc/passwd").is_err)
+    assert(resolve(r, ".obsidian/app.json").is_err)
+    assert(resolve(r, "a/node_modules/b.md").is_err)
+
+test "relative trims the root prefix":
+    assert_eq(relative("/tmp/vault", "/tmp/vault/a/b.md"), "a/b.md")

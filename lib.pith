@@ -1,0 +1,17 @@
+# package root.
+#
+# importing every module here makes `pith package check`, `pith package
+# lint` and `pith package test` cover the whole tree. the executable entry
+# point is main.pith.
+
+import src.protocol as protocol
+import src.transport as transport
+import src.tools as tools
+import src.vault as vault
+import src.frontmatter as frontmatter
+import src.notes_read as notes_read
+import src.notes_write as notes_write
+import src.search as search
+import src.frontmatter_tools as frontmatter_tools
+import src.vault_tools as vault_tools
+import src.stats as stats

@@ -1,0 +1,49 @@
+# newline-delimited framing over stdio.
+#
+# MCP's stdio transport is one JSON-RPC message per line, in both
+# directions. this reader buffers raw bytes and only decodes complete
+# lines, so a multi-byte utf-8 character split across reads stays intact.
+
+import std.bytes as bytes
+import std.io as io
+
+CHUNK_SIZE := 65536
+
+pub struct LineReader:
+    mut buf: Bytes
+    mut eof: Bool
+
+# a fresh reader with an empty buffer.
+pub fn reader() -> LineReader:
+    return LineReader(bytes.empty(), false)
+
+fn newline() -> Bytes:
+    return bytes.from_string_utf8("\n")
+
+impl LineReader:
+    # the next line without its terminator, or none at end of input.
+    fn next_line() -> String?:
+        while true:
+            at := bytes.index_of(self.buf, newline())
+            if at >= 0:
+                line_bytes := bytes.slice(self.buf, 0, at)
+                self.buf = bytes.slice(self.buf, at + 1, bytes.len(self.buf))
+                mut line := line_bytes.to_string_utf8() catch ""
+                if line.ends_with("\r"):
+                    line = line.substring(0, line.len() - 1)
+                return line
+            if self.eof:
+                if bytes.len(self.buf) > 0:
+                    line := self.buf.to_string_utf8() catch ""
+                    self.buf = bytes.empty()
+                    return line
+                return none
+            chunk := io.std_in().read_bytes(CHUNK_SIZE) catch bytes.empty()
+            if bytes.is_empty(chunk):
+                self.eof = true
+            else:
+                self.buf = bytes.concat(self.buf, chunk)
+
+# write one message followed by a newline and return the bytes written.
+pub fn write_line(line: String) -> Int!:
+    return io.write_stdout(line + "\n")

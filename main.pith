@@ -1,0 +1,159 @@
+# MCP server entry point.
+#
+# speaks MCP over stdio: newline-delimited JSON-RPC 2.0 on stdin/stdout.
+# the vault root is the first argument, or the working directory.
+
+import std.json as json
+import std.os as os
+import src.protocol as protocol
+import src.tools as tools
+import src.transport as transport
+
+import src.notes_read as notes_read
+import src.notes_write as notes_write
+import src.search as search
+import src.frontmatter_tools as frontmatter_tools
+import src.vault_tools as vault_tools
+import src.stats as stats
+
+SERVER_NAME := "pith-mcpvault"
+SERVER_VERSION := "0.1.0"
+DEFAULT_PROTOCOL := "2025-06-18"
+
+# tools that change the vault, for --read-only.
+fn mutating_names() -> List[String]:
+    return [
+        "write_note",
+        "patch_note",
+        "delete_note",
+        "move_note",
+        "move_file",
+        "update_frontmatter",
+        "manage_tags",
+    ]
+
+fn is_mutating(name: String) -> Bool:
+    for n in mutating_names():
+        if n == name:
+            return true
+    return false
+
+fn append_group(out: List[tools.Tool], group: List[tools.Tool], read_only: Bool):
+    for tool in group:
+        if read_only and is_mutating(tool.name):
+            continue
+        out.push(tool)
+
+fn all_tools(read_only: Bool) -> List[tools.Tool]:
+    mut out: List[tools.Tool] := []
+    append_group(out, notes_read.tools(), read_only)
+    append_group(out, notes_write.tools(), read_only)
+    append_group(out, search.tools(), read_only)
+    append_group(out, frontmatter_tools.tools(), read_only)
+    append_group(out, vault_tools.tools(), read_only)
+    append_group(out, stats.tools(), read_only)
+    return out
+
+# the initialize result: echo the client's protocol version, advertise tools.
+fn initialize_result(params: Int) -> Int:
+    mut version := DEFAULT_PROTOCOL
+    if params >= 0 and json.type_of(params) == "object":
+        if json.object_has(params, "protocolVersion"):
+            version = json.object_get_string(params, "protocolVersion")
+    result := json.make_object()
+    json.object_set(result, "protocolVersion", json.make_string(version))
+    caps := json.make_object()
+    json.object_set(caps, "tools", json.make_object())
+    json.object_set(result, "capabilities", caps)
+    info := json.make_object()
+    json.object_set(info, "name", json.make_string(SERVER_NAME))
+    json.object_set(info, "version", json.make_string(SERVER_VERSION))
+    json.object_set(result, "serverInfo", info)
+    return result
+
+fn tools_list_result(registry: List[tools.Tool]) -> Int:
+    arr := json.make_array()
+    for tool in registry:
+        obj := json.make_object()
+        json.object_set(obj, "name", json.make_string(tool.name))
+        json.object_set(obj, "description", json.make_string(tool.description))
+        schema := json.parse(tool.schema)
+        if schema >= 0:
+            json.object_set(obj, "inputSchema", schema)
+        json.array_push(arr, obj)
+    result := json.make_object()
+    json.object_set(result, "tools", arr)
+    return result
+
+fn content_result(r: tools.ToolResult) -> Int:
+    content := json.make_array()
+    block := json.make_object()
+    json.object_set(block, "type", json.make_string("text"))
+    json.object_set(block, "text", json.make_string(r.text))
+    json.array_push(content, block)
+    obj := json.make_object()
+    json.object_set(obj, "content", content)
+    json.object_set(obj, "isError", json.make_bool(r.is_error))
+    return obj
+
+fn call_tool(root: String, registry: List[tools.Tool], params: Int) -> Int:
+    if params < 0 or json.type_of(params) != "object":
+        return content_result(tools.fail_result("missing tool call parameters"))
+    mut name := ""
+    if json.object_has(params, "name"):
+        name = json.object_get_string(params, "name")
+    idx := tools.index_of(registry, name)
+    if idx < 0:
+        return content_result(tools.fail_result("unknown tool: " + name))
+    mut args := -1
+    if json.object_has(params, "arguments"):
+        args = json.object_get(params, "arguments")
+    return content_result(registry[idx].handler(root, args))
+
+fn handle_line(root: String, registry: List[tools.Tool], line: String):
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    parsed := protocol.parse_message(line)
+    if parsed.is_err:
+        transport.write_line(protocol.err_null(protocol.PARSE_ERROR, "parse error")) catch -1
+        return
+    msg := parsed.ok
+    if not msg.has_id:
+        return
+    if msg.method == "initialize":
+        transport.write_line(protocol.ok(msg.id, initialize_result(msg.params))) catch -1
+    elif msg.method == "ping":
+        transport.write_line(protocol.ok(msg.id, json.make_object())) catch -1
+    elif msg.method == "tools/list":
+        transport.write_line(protocol.ok(msg.id, tools_list_result(registry))) catch -1
+    elif msg.method == "tools/call":
+        transport.write_line(protocol.ok(msg.id, call_tool(root, registry, msg.params))) catch -1
+    else:
+        transport.write_line(protocol.err(msg.id, protocol.METHOD_NOT_FOUND, "method not found: " + msg.method)) catch -1
+
+fn serve(root: String, read_only: Bool):
+    registry := all_tools(read_only)
+    reader := transport.reader()
+    while true:
+        line := reader.next_line()
+        if line == none:
+            break
+        text := line.unwrap_or("")
+        if text.trim() == "":
+            continue
+        handle_line(root, registry, text)
+
+fn main():
+    argv := args()
+    mut root := os.cwd()
+    mut read_only := false
+    for arg, i in argv:
+        if i == 0:
+            continue
+        if arg == "--read-only":
+            read_only = true
+        elif arg.starts_with("--"):
+            continue
+        else:
+            root = arg
+    serve(root, read_only)
